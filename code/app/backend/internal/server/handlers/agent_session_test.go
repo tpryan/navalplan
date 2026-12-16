@@ -90,6 +90,10 @@ func (s *sessionTrackingStore) UpdateVoyageTrackName(_ context.Context, _ string
 	return nil
 }
 
+func (s *sessionTrackingStore) UpdateDayStopovers(_ context.Context, _ int64, _ model.StopoverList) error {
+	return nil
+}
+
 func agentServerWithSessionFailure(t *testing.T) (srv *httptest.Server, runCalled *bool) {
 	t.Helper()
 	called := false

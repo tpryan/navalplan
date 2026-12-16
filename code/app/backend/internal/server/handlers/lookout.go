@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"app/internal/gpx"
 	"app/internal/model"
 	"app/internal/safety"
 )
@@ -265,7 +266,7 @@ func (h *Handler) performLookoutAuditLogic(day *model.VoyageDay, briefing *model
 	var matchedPlannedTrack *model.VoyageTrack
 	if len(matchedPlannedTracks) > 0 {
 		matchedPlannedTrack = &matchedPlannedTracks[0]
-		plannedRouteInfo, distNM = formatPlannedRoutesForLookout(matchedPlannedTracks, distNM)
+		plannedRouteInfo, distNM = formatPlannedRoutesForDay(matchedPlannedTracks, day, distNM)
 		if alongEnv := formatAlongRouteEnvForLookout(matchedPlannedTracks, briefing); alongEnv != "" {
 			plannedRouteInfo = strings.TrimSpace(plannedRouteInfo) + "\n\n" + alongEnv + "\n"
 		}
@@ -404,44 +405,51 @@ func (h *Handler) findPlannedTracksForDay(ctx context.Context, day *model.Voyage
 		slog.WarnContext(ctx, "[lookout] Failed to list voyage tracks", "voyage_id", day.VoyageID, "day_id", day.ID, "error", err)
 		tracks = nil
 	}
+	matched := matchTracksForDay(day, tracks, dayPosition, 0, true)
+	if len(matched) > 0 {
+		return matched
+	}
+	if dayTracks, err := h.DB.ListDayTracks(ctx, day.ID); err == nil && len(dayTracks) > 0 {
+		return matchTracksForDay(day, dayTracks, dayPosition, 0, true)
+	}
+	return nil
+}
 
-	var plannedTracks []model.VoyageTrack
+// matchTracksForDay selects tracks matching a voyage day by explicit day ID, leg number,
+// start/end proximity, sequential multi-leg chain spanning Start -> End, or single-day fallback.
+func matchTracksForDay(day *model.VoyageDay, tracks []model.VoyageTrack, dayPosition, totalDays int, plannedOnly bool) []model.VoyageTrack {
+	if day == nil || len(tracks) == 0 {
+		return nil
+	}
+	var filtered []model.VoyageTrack
 	for _, tr := range tracks {
-		if tr.Kind == string(model.TrackKindPlanned) {
-			plannedTracks = append(plannedTracks, tr)
+		if plannedOnly && tr.Kind != string(model.TrackKindPlanned) {
+			continue
 		}
-	}
-
-	if len(plannedTracks) == 0 {
-		if dayTracks, err := h.DB.ListDayTracks(ctx, day.ID); err == nil {
-			for _, tr := range dayTracks {
-				if tr.Kind == string(model.TrackKindPlanned) {
-					plannedTracks = append(plannedTracks, tr)
-				}
-			}
+		if !plannedOnly && tr.Kind == string(model.TrackKindPlanned) {
+			continue
 		}
+		filtered = append(filtered, tr)
 	}
-
-	if len(plannedTracks) == 0 {
+	if len(filtered) == 0 {
 		return nil
 	}
 
 	hasSplitLegs := false
-	for _, tr := range plannedTracks {
+	for _, tr := range filtered {
 		if tr.VoyageDayID != nil || extractLegNumber(tr.Name) > 0 {
 			hasSplitLegs = true
 			break
 		}
 	}
 
-	candidateTracks := make([]model.VoyageTrack, 0, len(plannedTracks))
-	for _, tr := range plannedTracks {
-		if hasSplitLegs && isRedundantUnsplitMasterTrack(tr, plannedTracks, day) {
+	candidateTracks := make([]model.VoyageTrack, 0, len(filtered))
+	for _, tr := range filtered {
+		if hasSplitLegs && isRedundantUnsplitMasterTrack(tr, filtered, day) {
 			continue
 		}
 		candidateTracks = append(candidateTracks, tr)
 	}
-
 	if len(candidateTracks) == 0 {
 		return nil
 	}
@@ -505,11 +513,39 @@ func (h *Handler) findPlannedTracksForDay(ctx context.Context, day *model.Voyage
 		return matched
 	}
 
+	// (d) Check for a sequential chain of legs spanning day.Start -> intermediate stopover(s) -> day.End
+	if hasDayCoords && len(candidateTracks) >= 2 {
+		if chain := findChainedTracksForDay(candidateTracks, day); len(chain) >= 2 {
+			return chain
+		}
+	}
+
+	// (e) On a single-day trip (or day 1 of a 1-day voyage), match tracks departing or arriving at the day's harbor
+	if hasDayCoords && (totalDays == 1 || day.DayType == model.DayTypeDayTrip) {
+		for _, tr := range candidateTracks {
+			if day.ID != 0 && tr.VoyageDayID != nil && *tr.VoyageDayID != day.ID {
+				continue
+			}
+			startLat, startLng, endLat, endLng, ok := extractTrackEndpoints(&tr)
+			if !ok {
+				continue
+			}
+			dStart := lookoutHaversineNM(startLat, startLng, day.StartLatitude, day.StartLongitude)
+			dEnd := lookoutHaversineNM(endLat, endLng, day.EndLatitude, day.EndLongitude)
+			if dStart <= 3.0 || dEnd <= 3.0 {
+				addMatch(tr)
+			}
+		}
+		if len(matched) > 0 {
+			return gpx.OrderTrackChain(matched, day)
+		}
+	}
+
 	if hasSplitLegs {
 		return nil
 	}
 
-	// 4. If exactly 1 planned track and Day 1
+	// 4. If exactly 1 candidate track and Day 1
 	if len(candidateTracks) == 1 && dayPosition == 1 {
 		return []model.VoyageTrack{candidateTracks[0]}
 	}
@@ -521,6 +557,66 @@ func (h *Handler) findPlannedTracksForDay(ctx context.Context, day *model.Voyage
 	}
 
 	return nil
+}
+
+// findChainedTracksForDay finds an ordered sequence of 2+ tracks whose first track departs
+// within 3 NM of day.Start, each consecutive track joins within 1 NM, and the last arrives within 3 NM of day.End.
+func findChainedTracksForDay(candidates []model.VoyageTrack, day *model.VoyageDay) []model.VoyageTrack {
+	type trackEP struct {
+		idx                    int
+		sLat, sLng, eLat, eLng float64
+		ok                     bool
+	}
+	eps := make([]trackEP, 0, len(candidates))
+	for i := range candidates {
+		tr := candidates[i]
+		if day.ID != 0 && tr.VoyageDayID != nil && *tr.VoyageDayID != day.ID {
+			continue
+		}
+		sLat, sLng, eLat, eLng, ok := extractTrackEndpoints(&tr)
+		if ok {
+			eps = append(eps, trackEP{idx: i, sLat: sLat, sLng: sLng, eLat: eLat, eLng: eLng, ok: true})
+		}
+	}
+	if len(eps) < 2 {
+		return nil
+	}
+	var best []model.VoyageTrack
+	used := make([]bool, len(eps))
+	var dfs func(curEndLat, curEndLng float64, path []int)
+	dfs = func(curEndLat, curEndLng float64, path []int) {
+		if len(best) > 0 {
+			return
+		}
+		if len(path) >= 2 && lookoutHaversineNM(curEndLat, curEndLng, day.EndLatitude, day.EndLongitude) <= 3.0 {
+			best = make([]model.VoyageTrack, len(path))
+			for k, pIdx := range path {
+				best[k] = candidates[eps[pIdx].idx]
+			}
+			return
+		}
+		if len(path) >= 6 {
+			return
+		}
+		for i, ep := range eps {
+			if used[i] {
+				continue
+			}
+			if lookoutHaversineNM(curEndLat, curEndLng, ep.sLat, ep.sLng) <= 1.0 {
+				used[i] = true
+				dfs(ep.eLat, ep.eLng, append(path, i))
+				used[i] = false
+			}
+		}
+	}
+	for i, ep := range eps {
+		if lookoutHaversineNM(ep.sLat, ep.sLng, day.StartLatitude, day.StartLongitude) <= 3.0 {
+			used[i] = true
+			dfs(ep.eLat, ep.eLng, []int{i})
+			used[i] = false
+		}
+	}
+	return best
 }
 
 func isRedundantUnsplitMasterTrack(tr model.VoyageTrack, allPlanned []model.VoyageTrack, day *model.VoyageDay) bool {
@@ -571,6 +667,36 @@ func isRedundantUnsplitMasterTrack(tr model.VoyageTrack, allPlanned []model.Voya
 		}
 	}
 	return false
+}
+
+func formatPlannedRoutesForDay(tracks []model.VoyageTrack, day *model.VoyageDay, fallbackDist float64) (string, float64) {
+	if len(tracks) >= 2 && gpx.IsSequentialTrackChain(tracks, day) {
+		ordered := gpx.OrderTrackChain(tracks, day)
+		var sb strings.Builder
+		totalDist := 0.0
+		sb.WriteString(fmt.Sprintf("Sequential Planned Legs for this day (%d connected legs):\n\n", len(ordered)))
+		for i := range ordered {
+			tr := &ordered[i]
+			legBlock, legDist := formatPlannedRouteForLookout(tr, 0)
+			totalDist += legDist
+			legName := strings.TrimSpace(tr.Name)
+			if legName == "" {
+				legName = fmt.Sprintf("Leg %d", i+1)
+			}
+			sb.WriteString(fmt.Sprintf("=== Planned Leg %d of %d: %s ===\n", i+1, len(ordered), legName))
+			if legBlock != "" {
+				sb.WriteString(legBlock)
+			} else if legDist > 0 {
+				sb.WriteString(fmt.Sprintf("Intended Planned Route: %q (Distance: %.1f NM)\n", legName, legDist))
+			}
+			sb.WriteString("\n")
+		}
+		if totalDist <= 0 {
+			totalDist = fallbackDist
+		}
+		return sb.String(), totalDist
+	}
+	return formatPlannedRoutesForLookout(tracks, fallbackDist)
 }
 
 func formatPlannedRoutesForLookout(tracks []model.VoyageTrack, fallbackDist float64) (string, float64) {
@@ -800,8 +926,16 @@ func buildLookoutPrompt(day *model.VoyageDay, briefing *model.Briefing, distNM, 
 	}
 
 	var routeWaypointsInfo string
+	if day != nil && day.HasStopovers() {
+		var sb strings.Builder
+		sb.WriteString("\nIntermediate Stopovers (evaluate anchorages/moorings, exposure, tidal gates, and hazards at each stopover):\n")
+		for _, s := range day.Stopovers {
+			fmt.Fprintf(&sb, "  * %s (%.4f, %.4f)\n", s.Name, s.Latitude, s.Longitude)
+		}
+		routeWaypointsInfo += sb.String()
+	}
 	if len(routeWaypoints) > 0 && routeWaypoints[0] != "" {
-		routeWaypointsInfo = fmt.Sprintf("\n%s\n", strings.TrimSpace(routeWaypoints[0]))
+		routeWaypointsInfo += fmt.Sprintf("\n%s\n", strings.TrimSpace(routeWaypoints[0]))
 	}
 	if len(briefing.PilotNotes) > 0 && string(briefing.PilotNotes) != "null" && string(briefing.PilotNotes) != "{}" {
 		routeWaypointsInfo += fmt.Sprintf("\nPilot Notes & Local Notices to Mariners (surface any valid local_notices as navigation alerts):\n%s\n", strings.TrimSpace(string(briefing.PilotNotes)))

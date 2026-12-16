@@ -41,6 +41,7 @@ type DBStore interface {
 	GetPreviousDay(ctx context.Context, voyageID int64, beforeDate time.Time) (*model.VoyageDay, error)
 	DeletePassagePoints(ctx context.Context, voyageID int64) error
 	UpdateDay(ctx context.Context, d *model.VoyageDay) error
+	UpdateDayStopovers(ctx context.Context, dayID int64, stopovers model.StopoverList) error
 	DeleteDay(ctx context.Context, id int64) error
 	ListAllFutureDays(ctx context.Context) ([]model.VoyageDay, error)
 	ListDaysInWindow(ctx context.Context, days int) ([]model.VoyageDay, error)

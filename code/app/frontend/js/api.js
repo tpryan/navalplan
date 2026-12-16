@@ -81,6 +81,7 @@ function normalizeDay(d) {
   }
   if (!d.stop_type && d.day_type) d.stop_type = d.day_type;
   if (!d.day_type && d.stop_type) d.day_type = d.stop_type;
+  d.stopovers = Array.isArray(d.stopovers) ? d.stopovers : [];
   return d;
 }
 
@@ -252,6 +253,23 @@ export const API = {
     });
     if (!res.ok) throw new Error('Failed to delete day');
     return res.json();
+  },
+
+  async detectDayStopovers(dayId) {
+    const res = await apiFetch(`${API_BASE}/days/${dayId}/stopover/detect`, {
+      method: 'POST',
+    });
+    if (!res.ok) throw new Error('Failed to detect stopovers from tracks');
+    return normalizeDay(await res.json());
+  },
+
+  async detectVoyageStopovers(voyageId) {
+    const res = await apiFetch(`${API_BASE}/voyages/${voyageId}/stopover/detect`, {
+      method: 'POST',
+    });
+    if (!res.ok) throw new Error('Failed to detect voyage stopovers from tracks');
+    const data = await res.json();
+    return (data || []).map(normalizeDay);
   },
 
   async getPublicDays(token) {

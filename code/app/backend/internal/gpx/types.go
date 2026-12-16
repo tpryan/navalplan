@@ -82,6 +82,8 @@ type Point struct {
 	Time      *time.Time `json:"time,omitempty"`
 	SpeedKts  *float64   `json:"speed_kts,omitempty"`
 	CourseDeg *float64   `json:"course_deg,omitempty"`
+	Name      string     `json:"name,omitempty"`
+	Desc      string     `json:"desc,omitempty"`
 }
 
 // ParsedTrack holds the processed track metrics and geometries.

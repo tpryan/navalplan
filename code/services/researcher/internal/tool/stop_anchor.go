@@ -16,12 +16,19 @@ const (
 	stateDayLongitude       = "day_longitude"
 	stateStopLatitude       = "stop_latitude"
 	stateStopLongitude      = "stop_longitude"
+	stateStopAnchors        = "stop_anchors"
 	stateAreaRadiusMeters   = "area_radius_meters"
 	StateKeyBriefingWeather = "briefing_weather"
 	StateKeyBriefingTides   = "briefing_tides"
 	StateKeyBriefingSun     = "briefing_sun"
 	StateKeyVerifiedPlaces  = "verified_places"
 )
+
+type anchorPoint struct {
+	Name string
+	Lat  float64
+	Lng  float64
+}
 
 // setSessionState safely writes a key-value pair to the ADK session state if
 // available, recovering from mock contexts that panic on State().
@@ -146,6 +153,48 @@ func toFloat(v any) (float64, bool) {
 	return 0, false
 }
 
+// stopAnchors reads all permitted search anchors for the session: the primary stop
+// plus any intermediate track/manual stopovers stored under stateStopAnchors.
+func stopAnchors(ctx agent.Context) []anchorPoint {
+	var out []anchorPoint
+	if raw, ok := getSessionState(ctx, stateStopAnchors); ok {
+		parseMap := func(m map[string]any) {
+			lat, okLat := toFloat(m["latitude"])
+			lng, okLng := toFloat(m["longitude"])
+			if !okLat || !okLng || (lat == 0 && lng == 0) {
+				return
+			}
+			name, _ := m["name"].(string)
+			out = append(out, anchorPoint{Name: name, Lat: lat, Lng: lng})
+		}
+		switch list := raw.(type) {
+		case []any:
+			for _, item := range list {
+				if m, okM := item.(map[string]any); okM {
+					parseMap(m)
+				}
+			}
+		case []map[string]any:
+			for _, m := range list {
+				parseMap(m)
+			}
+		}
+	}
+	if lat, lng, ok := stopAnchor(ctx); ok {
+		dup := false
+		for _, a := range out {
+			if haversineDistance(a.Lat, a.Lng, lat, lng)/1852.0 <= 0.1 {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append([]anchorPoint{{Lat: lat, Lng: lng}}, out...)
+		}
+	}
+	return out
+}
+
 // anchorCoords returns the coordinates to search around: the requested ones,
 // or the stop's when the request is more than anchorOverrideNM away.
 func anchorCoords(reqLat, reqLng, stopLat, stopLng float64) (float64, float64, bool) {
@@ -156,19 +205,44 @@ func anchorCoords(reqLat, reqLng, stopLat, stopLng float64) (float64, float64, b
 	return reqLat, reqLng, false
 }
 
-// anchorRequest applies the stop anchor (if any) to a place search request
+// anchorCoordsMulti keeps requested coordinates when they lie within anchorOverrideNM
+// of any allowed anchor (primary stop or intermediate stopover); otherwise snaps to
+// the nearest allowed anchor so city-center drift is corrected without blocking stopovers.
+func anchorCoordsMulti(reqLat, reqLng float64, anchors []anchorPoint) (float64, float64, bool) {
+	if len(anchors) == 0 {
+		return reqLat, reqLng, false
+	}
+	if reqLat == 0 && reqLng == 0 {
+		return anchors[0].Lat, anchors[0].Lng, true
+	}
+	bestIdx := 0
+	bestDistNM := haversineDistance(reqLat, reqLng, anchors[0].Lat, anchors[0].Lng) / 1852.0
+	for i := 1; i < len(anchors); i++ {
+		d := haversineDistance(reqLat, reqLng, anchors[i].Lat, anchors[i].Lng) / 1852.0
+		if d < bestDistNM {
+			bestDistNM = d
+			bestIdx = i
+		}
+	}
+	if bestDistNM <= anchorOverrideNM {
+		return reqLat, reqLng, false
+	}
+	return anchors[bestIdx].Lat, anchors[bestIdx].Lng, true
+}
+
+// anchorRequest applies the stop anchor(s) (if any) to a place search request
 // and logs when it overrides the LLM-supplied coordinates.
 func anchorRequest(ctx agent.Context, req PlacesRequest) PlacesRequest {
-	stopLat, stopLng, ok := stopAnchor(ctx)
-	if !ok {
+	anchors := stopAnchors(ctx)
+	if len(anchors) == 0 {
 		return req
 	}
-	lat, lng, overridden := anchorCoords(req.Latitude, req.Longitude, stopLat, stopLng)
+	lat, lng, overridden := anchorCoordsMulti(req.Latitude, req.Longitude, anchors)
 	if overridden {
-		slog.WarnContext(ctx, "Place search centred away from the stop; re-anchoring on stop coordinates",
+		slog.WarnContext(ctx, "Place search centred away from stop anchors; re-anchoring on nearest anchor",
 			"query", req.Query,
 			"requested_lat", req.Latitude, "requested_lng", req.Longitude,
-			"stop_lat", stopLat, "stop_lng", stopLng)
+			"anchor_lat", lat, "anchor_lng", lng)
 		req.Latitude, req.Longitude = lat, lng
 	}
 	return req

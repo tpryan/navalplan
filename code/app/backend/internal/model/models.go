@@ -2,8 +2,10 @@ package model
 
 import (
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"math"
+	"strings"
 	"time"
 )
 
@@ -67,24 +69,91 @@ const (
 	DayTypeDayTrip      = "day_trip"      // same-day round trip (start == end)
 )
 
+// Stopover represents an intermediate harbor, cove, or waypoint visited during a voyage day.
+type Stopover struct {
+	Name            string  `json:"name"`
+	PreciseLocation string  `json:"precise_location,omitempty"`
+	Latitude        float64 `json:"latitude"`
+	Longitude       float64 `json:"longitude"`
+	Source          string  `json:"source,omitempty"`
+	TrackID         string  `json:"track_id,omitempty"`
+}
+
+// StopoverList stores intermediate stopovers in a nullable JSONB column.
+// A nil slice represents unset/uninitialized (SQL NULL); an empty non-nil slice
+// represents an explicit empty list (SQL '[]').
+type StopoverList []Stopover
+
+// Value implements driver.Valuer for JSONB persistence.
+func (s StopoverList) Value() (driver.Value, error) {
+	if s == nil {
+		return nil, nil
+	}
+	b, err := json.Marshal([]Stopover(s))
+	if err != nil {
+		return nil, err
+	}
+	return string(b), nil
+}
+
+// Scan implements sql.Scanner for JSONB retrieval.
+func (s *StopoverList) Scan(value interface{}) error {
+	if value == nil {
+		*s = nil
+		return nil
+	}
+	var raw []byte
+	switch v := value.(type) {
+	case []byte:
+		raw = v
+	case string:
+		raw = []byte(v)
+	default:
+		return errors.New("type assertion to []byte failed for StopoverList")
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		*s = nil
+		return nil
+	}
+	var parsed []Stopover
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return err
+	}
+	if parsed == nil {
+		parsed = []Stopover{}
+	}
+	*s = StopoverList(parsed)
+	return nil
+}
+
+// ResearchAnchor represents a location researched for facilities, pilotage, and local context.
+type ResearchAnchor struct {
+	Name      string  `json:"name"`
+	Latitude  float64 `json:"latitude"`
+	Longitude float64 `json:"longitude"`
+	Role      string  `json:"role"`
+}
+
 // VoyageDay represents a daily leg within a voyage with a starting point and ending point.
 type VoyageDay struct {
-	ID                   int64     `json:"id" db:"id"`
-	VoyageID             int64     `json:"voyage_id" db:"voyage_id"`
-	TargetDate           time.Time `json:"target_date" db:"target_date"`
-	DayType              string    `json:"day_type" db:"day_type"`
-	StartLocationName    string    `json:"start_location_name" db:"start_location_name"`
-	StartPreciseLocation string    `json:"start_precise_location" db:"start_precise_location"`
-	StartLatitude        float64   `json:"start_latitude" db:"start_latitude"`
-	StartLongitude       float64   `json:"start_longitude" db:"start_longitude"`
-	EndLocationName      string    `json:"end_location_name" db:"end_location_name"`
-	EndPreciseLocation   string    `json:"end_precise_location" db:"end_precise_location"`
-	EndLatitude          float64   `json:"end_latitude" db:"end_latitude"`
-	EndLongitude         float64   `json:"end_longitude" db:"end_longitude"`
-	SearchRadius         int       `json:"search_radius" db:"search_radius"`
-	SearchRadiusUnit     string    `json:"search_radius_unit" db:"search_radius_unit"`
-	Notes                string    `json:"notes" db:"notes"`
-	CreatedAt            time.Time `json:"created_at" db:"created_at"`
+	ID                   int64        `json:"id" db:"id"`
+	VoyageID             int64        `json:"voyage_id" db:"voyage_id"`
+	TargetDate           time.Time    `json:"target_date" db:"target_date"`
+	DayType              string       `json:"day_type" db:"day_type"`
+	StartLocationName    string       `json:"start_location_name" db:"start_location_name"`
+	StartPreciseLocation string       `json:"start_precise_location" db:"start_precise_location"`
+	StartLatitude        float64      `json:"start_latitude" db:"start_latitude"`
+	StartLongitude       float64      `json:"start_longitude" db:"start_longitude"`
+	EndLocationName      string       `json:"end_location_name" db:"end_location_name"`
+	EndPreciseLocation   string       `json:"end_precise_location" db:"end_precise_location"`
+	EndLatitude          float64      `json:"end_latitude" db:"end_latitude"`
+	EndLongitude         float64      `json:"end_longitude" db:"end_longitude"`
+	SearchRadius         int          `json:"search_radius" db:"search_radius"`
+	SearchRadiusUnit     string       `json:"search_radius_unit" db:"search_radius_unit"`
+	Stopovers            StopoverList `json:"stopovers" db:"stopovers"`
+	Notes                string       `json:"notes" db:"notes"`
+	CreatedAt            time.Time    `json:"created_at" db:"created_at"`
 }
 
 // DistanceNM returns the rhumb-line/great-circle distance in nautical miles from Start to End.
@@ -129,6 +198,72 @@ func (d VoyageDay) PrimaryLocationName() string {
 		return d.EndLocationName
 	}
 	return d.StartLocationName
+}
+
+// HasStopovers reports whether the day has one or more intermediate stopovers.
+func (d VoyageDay) HasStopovers() bool {
+	return len(d.Stopovers) > 0
+}
+
+// ResearchAnchors returns the primary destination anchor followed by any distinct
+// intermediate stopovers (> 0.3 NM from earlier anchors).
+func (d VoyageDay) ResearchAnchors() []ResearchAnchor {
+	destLat := d.EndLatitude
+	destLng := d.EndLongitude
+	if destLat == 0 && destLng == 0 {
+		destLat = d.StartLatitude
+		destLng = d.StartLongitude
+	}
+	anchors := make([]ResearchAnchor, 0, 1+len(d.Stopovers))
+	if destLat != 0 || destLng != 0 {
+		anchors = append(anchors, ResearchAnchor{
+			Name:      d.PrimaryLocationName(),
+			Latitude:  destLat,
+			Longitude: destLng,
+			Role:      "destination",
+		})
+	}
+	for _, s := range d.Stopovers {
+		if s.Latitude == 0 && s.Longitude == 0 {
+			continue
+		}
+		dup := false
+		for _, a := range anchors {
+			if haversineNM(a.Latitude, a.Longitude, s.Latitude, s.Longitude) <= 0.3 {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		name := strings.TrimSpace(s.Name)
+		if name == "" {
+			name = "Stopover"
+		}
+		anchors = append(anchors, ResearchAnchor{
+			Name:      name,
+			Latitude:  s.Latitude,
+			Longitude: s.Longitude,
+			Role:      "stopover",
+		})
+	}
+	return anchors
+}
+
+func haversineNM(lat1, lon1, lat2, lon2 float64) float64 {
+	const r = 3440.065
+	dLat := (lat2 - lat1) * math.Pi / 180.0
+	dLon := (lon2 - lon1) * math.Pi / 180.0
+	a := math.Sin(dLat/2)*math.Sin(dLat/2) +
+		math.Cos(lat1*math.Pi/180.0)*math.Cos(lat2*math.Pi/180.0)*
+			math.Sin(dLon/2)*math.Sin(dLon/2)
+	if a > 1.0 {
+		a = 1.0
+	} else if a < 0.0 {
+		a = 0.0
+	}
+	return r * 2 * math.Atan2(math.Sqrt(a), math.Sqrt(1-a))
 }
 
 // WeatherSummary holds structured weather forecast data for a voyage day.

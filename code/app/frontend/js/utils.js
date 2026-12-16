@@ -1273,5 +1273,69 @@ export function findNearbyJoinTargetStop(stops, clickedLat, clickedLng, selected
     return candidates[0];
 }
 
+/**
+ * getDayStopovers returns normalized intermediate stopovers for a voyage day.
+ * @param {object} day
+ * @returns {Array<{name:string, precise_location?:string, latitude:number, longitude:number, source?:string, track_id?:string}>}
+ */
+export function getDayStopovers(day) {
+    if (!day || !Array.isArray(day.stopovers)) return [];
+    return day.stopovers.filter(s => s && typeof s.latitude === 'number' && typeof s.longitude === 'number');
+}
+
+/**
+ * groupFacilitiesByStop groups a day's facilities by their stop_name anchor so
+ * briefings and reports present primary-harbor and stopover facilities separately.
+ * @param {Array<object>} facilities
+ * @param {string} [primaryStopName]
+ * @returns {{ grouped: boolean, groups: Array<{ stopName: string, isStopover: boolean, facilities: Array<object> }> }}
+ */
+export function groupFacilitiesByStop(facilities, primaryStopName = '') {
+    const list = Array.isArray(facilities) ? facilities.filter(Boolean) : [];
+    if (list.length === 0) {
+        return { grouped: false, groups: [] };
+    }
+    const primaryNorm = (primaryStopName || '').split(',')[0].trim().toLowerCase();
+    const order = [];
+    const byKey = new Map();
+    const unlabeled = [];
+
+    for (const f of list) {
+        const rawLabel = (f.stop_name || '').trim();
+        if (!rawLabel) {
+            unlabeled.push(f);
+            continue;
+        }
+        const key = rawLabel.toLowerCase();
+        if (!byKey.has(key)) {
+            byKey.set(key, { stopName: rawLabel, facilities: [] });
+            order.push(key);
+        }
+        byKey.get(key).facilities.push(f);
+    }
+
+    if (order.length <= 1) {
+        const singleName = order.length === 1 ? byKey.get(order[0]).stopName : (primaryStopName || '');
+        return {
+            grouped: false,
+            groups: [{ stopName: singleName, isStopover: false, facilities: list }],
+        };
+    }
+
+    // Place primary stop first (if present), followed by intermediate stopovers in order.
+    const primaryKey = order.find(k => primaryNorm && (k === primaryNorm || k.startsWith(primaryNorm) || primaryNorm.startsWith(k))) || order[0];
+    if (unlabeled.length > 0) {
+        byKey.get(primaryKey).facilities.push(...unlabeled);
+    }
+    const sortedKeys = [primaryKey, ...order.filter(k => k !== primaryKey)];
+    const groups = sortedKeys.map((k, idx) => ({
+        stopName: byKey.get(k).stopName,
+        isStopover: idx > 0,
+        facilities: byKey.get(k).facilities,
+    }));
+    return { grouped: true, groups };
+}
+
+
 
 

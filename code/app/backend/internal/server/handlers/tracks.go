@@ -125,6 +125,10 @@ func (h *Handler) UploadVoyageTrack(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if len(savedTracks) > 0 && len(days) > 0 {
+		h.syncStopoversForDaysFromTracks(r.Context(), voyageID, days)
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	json.NewEncoder(w).Encode(savedTracks)
@@ -202,6 +206,10 @@ func (h *Handler) UploadDayTrack(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		savedTracks = append(savedTracks, mTrack)
+	}
+
+	if len(savedTracks) > 0 && day != nil {
+		h.syncStopoversForDaysFromTracks(r.Context(), voyageID, []model.VoyageDay{*day})
 	}
 
 	w.Header().Set("Content-Type", "application/json")

@@ -106,7 +106,7 @@ func (db *DB) ListDaysInWindow(ctx context.Context, windowDays int) ([]model.Voy
 		       COALESCE(d.end_location_name, '') AS end_location_name,
 		       COALESCE(d.end_precise_location, '') AS end_precise_location,
 		       d.end_latitude, d.end_longitude,
-		       d.search_radius, d.search_radius_unit, COALESCE(d.notes, '') AS notes, d.created_at
+		       d.search_radius, d.search_radius_unit, d.stopovers, COALESCE(d.notes, '') AS notes, d.created_at
 		FROM voyage_day d
 		JOIN voyage v ON d.voyage_id = v.id
 		WHERE d.target_date >= CURRENT_DATE
@@ -130,7 +130,7 @@ func (db *DB) ListAllFutureDays(ctx context.Context) ([]model.VoyageDay, error) 
 		       COALESCE(d.end_location_name, '') AS end_location_name,
 		       COALESCE(d.end_precise_location, '') AS end_precise_location,
 		       d.end_latitude, d.end_longitude,
-		       d.search_radius, d.search_radius_unit, COALESCE(d.notes, '') AS notes, d.created_at
+		       d.search_radius, d.search_radius_unit, d.stopovers, COALESCE(d.notes, '') AS notes, d.created_at
 		FROM voyage_day d
 		JOIN voyage v ON d.voyage_id = v.id
 		WHERE d.target_date >= CURRENT_DATE

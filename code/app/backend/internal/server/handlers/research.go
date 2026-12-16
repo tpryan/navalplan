@@ -30,6 +30,7 @@ type AgentOutput struct {
 type Facility struct {
 	Name            string          `json:"name"`
 	Type            string          `json:"type"`
+	StopName        string          `json:"stop_name,omitempty"`
 	Website         string          `json:"website,omitempty"`
 	Address         string          `json:"address,omitempty"`
 	Latitude        float64         `json:"latitude"`
@@ -80,6 +81,56 @@ func nearbyFacilities(facs []Facility, lat, lng, maxNM float64) []Facility {
 		widest = kept
 	}
 	return append(widest, coordless...)
+}
+
+// nearbyFacilitiesForAnchors applies the progressive ring filter independently
+// around each research anchor (primary destination + any intermediate stopovers)
+// so dense facilities at one harbor never crowd out an intermediate stopover.
+func nearbyFacilitiesForAnchors(facs []Facility, anchors []model.ResearchAnchor, maxNM float64) []Facility {
+	if len(anchors) == 0 {
+		return facs
+	}
+	if len(anchors) == 1 {
+		return nearbyFacilities(facs, anchors[0].Latitude, anchors[0].Longitude, maxNM)
+	}
+	coordless := []Facility{}
+	buckets := make([][]Facility, len(anchors))
+	for _, f := range facs {
+		if f.Latitude == 0 && f.Longitude == 0 {
+			coordless = append(coordless, f)
+			continue
+		}
+		bestIdx := -1
+		bestDist := maxNM + 1.0
+		for i, a := range anchors {
+			d := haversine(a.Latitude, a.Longitude, f.Latitude, f.Longitude, "nm")
+			if d <= maxNM && d < bestDist {
+				bestDist = d
+				bestIdx = i
+			}
+		}
+		if bestIdx >= 0 {
+			f.StopName = anchors[bestIdx].Name
+			buckets[bestIdx] = append(buckets[bestIdx], f)
+		}
+	}
+	seen := make(map[string]bool, len(facs))
+	merged := make([]Facility, 0, len(facs))
+	for i, a := range anchors {
+		kept := nearbyFacilities(buckets[i], a.Latitude, a.Longitude, maxNM)
+		for _, f := range kept {
+			key := fmt.Sprintf("%s|%.4f|%.4f", strings.ToLower(strings.TrimSpace(f.Name)), f.Latitude, f.Longitude)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			if f.StopName == "" {
+				f.StopName = a.Name
+			}
+			merged = append(merged, f)
+		}
+	}
+	return append(merged, coordless...)
 }
 
 func geocodeFacility(ctx context.Context, name, vicinity string, centerLat, centerLng float64) (float64, float64, error) {
@@ -265,13 +316,23 @@ func (h *Handler) performDayResearchLogic(day *model.VoyageDay, sessionID string
 			hasCourse = true
 		}
 	}
-	matchedPlannedTrack := h.findPlannedTrackForDay(ctx, day, dayPosition)
-	var plannedRouteInfo string
-	if matchedPlannedTrack != nil {
-		plannedRouteInfo, distNM = formatPlannedRouteForLookout(matchedPlannedTrack, distNM)
-	}
+	allTracks, _ := h.DB.ListVoyageTracks(ctx, day.VoyageID)
+	h.ensureStopoversForDayResearch(ctx, day, allTracks, dayPosition, len(allDays))
 
-	if err == nil && len(days) > 1 && !isPassage {
+	matchedPlannedTracks := matchTracksForDay(day, allTracks, dayPosition, len(allDays), true)
+	if len(matchedPlannedTracks) == 0 {
+		if dayTracks, trackErr := h.DB.ListDayTracks(ctx, day.ID); trackErr == nil && len(dayTracks) > 0 {
+			matchedPlannedTracks = matchTracksForDay(day, dayTracks, dayPosition, len(allDays), true)
+		}
+	}
+	var plannedRouteInfo string
+	if len(matchedPlannedTracks) > 0 {
+		plannedRouteInfo, distNM = formatPlannedRoutesForDay(matchedPlannedTracks, day, distNM)
+	}
+	hasPlannedTrack := len(matchedPlannedTracks) > 0
+	hasStopovers := day.HasStopovers()
+
+	if err == nil && len(days) > 1 && !isPassage && !hasStopovers {
 		for _, earlier := range days {
 			if earlier.ID == day.ID {
 				break
@@ -282,7 +343,7 @@ func (h *Handler) performDayResearchLogic(day *model.VoyageDay, sessionID string
 			if daysWithin2NM(earlier, *day) {
 				earlierBriefing, err := h.DB.GetBriefing(ctx, earlier.ID)
 				if err == nil && earlierBriefing != nil && hasValidFacilities(earlierBriefing.Facilities) {
-					if sameCalendarDay(earlier.TargetDate, day.TargetDate) && matchedPlannedTrack == nil {
+					if sameCalendarDay(earlier.TargetDate, day.TargetDate) && !hasPlannedTrack {
 						slog.InfoContext(ctx, "Day within 2 NM on same date detected, cloning briefing", "day_id", day.ID, "earlier_day_id", earlier.ID)
 						h.broadcastProgress(sessionID, "clone", fmt.Sprintf("Cloning research from earlier day for %s", destName))
 						newBriefing := &model.Briefing{
@@ -313,7 +374,7 @@ func (h *Handler) performDayResearchLogic(day *model.VoyageDay, sessionID string
 	var nearbyBriefing *model.Briefing
 	var nearbyErr error
 	var reusableFacilities json.RawMessage
-	if !isPassage {
+	if !isPassage && !hasStopovers {
 		if earlierNearbyBriefing != nil {
 			nearbyBriefing = earlierNearbyBriefing
 		} else {
@@ -321,11 +382,22 @@ func (h *Handler) performDayResearchLogic(day *model.VoyageDay, sessionID string
 		}
 	}
 
+	anchors := day.ResearchAnchors()
+	stopAnchorsState := make([]map[string]any, 0, len(anchors))
+	for _, a := range anchors {
+		stopAnchorsState = append(stopAnchorsState, map[string]any{
+			"name":      a.Name,
+			"latitude":  a.Latitude,
+			"longitude": a.Longitude,
+			"role":      a.Role,
+		})
+	}
 	sessionState := map[string]any{
 		"stop_latitude":     destLat,
 		"stop_longitude":    destLng,
 		"day_end_latitude":  destLat,
 		"day_end_longitude": destLng,
+		"stop_anchors":      stopAnchorsState,
 	}
 	if err := h.Agent.CreateSession(ctx, appName, userID, agentSessionID, sessionState); err != nil {
 		slog.ErrorContext(ctx, "Failed to create agent session", "error", err)
@@ -510,8 +582,17 @@ func (h *Handler) performDayResearchLogic(day *model.VoyageDay, sessionID string
 			go func(i int) {
 				defer wg.Done()
 				f := facilities[i]
-				slog.InfoContext(ctx, fmt.Sprintf("Geocoding facility missing coordinates: %s near %s", f.Name, destName))
-				lat, lng, err := geocodeFacility(ctx, f.Name, destName, destLat, destLng)
+				geoName, geoLat, geoLng := destName, destLat, destLng
+				if f.StopName != "" {
+					for _, a := range anchors {
+						if strings.EqualFold(a.Name, f.StopName) {
+							geoName, geoLat, geoLng = a.Name, a.Latitude, a.Longitude
+							break
+						}
+					}
+				}
+				slog.InfoContext(ctx, fmt.Sprintf("Geocoding facility missing coordinates: %s near %s", f.Name, geoName))
+				lat, lng, err := geocodeFacility(ctx, f.Name, geoName, geoLat, geoLng)
 				if err == nil {
 					facilities[i].Latitude = lat
 					facilities[i].Longitude = lng
@@ -522,9 +603,12 @@ func (h *Handler) performDayResearchLogic(day *model.VoyageDay, sessionID string
 		}
 		wg.Wait()
 
-		facilities = nearbyFacilities(facilities, destLat, destLng, radiusToNM(day.SearchRadius, day.SearchRadiusUnit))
+		facilities = nearbyFacilitiesForAnchors(facilities, anchors, radiusToNM(day.SearchRadius, day.SearchRadiusUnit))
 
 		sort.Slice(facilities, func(i, j int) bool {
+			if facilities[i].StopName != facilities[j].StopName {
+				return facilities[i].StopName < facilities[j].StopName
+			}
 			if facilities[i].Type != facilities[j].Type {
 				return facilities[i].Type < facilities[j].Type
 			}
@@ -612,7 +696,7 @@ func (h *Handler) GetBriefing(w http.ResponseWriter, r *http.Request) {
 	if len(briefing.Facilities) > 0 {
 		var facs []Facility
 		if err := json.Unmarshal(briefing.Facilities, &facs); err == nil {
-			facs = nearbyFacilities(facs, destLat, destLng, radiusToNM(day.SearchRadius, day.SearchRadiusUnit))
+			facs = nearbyFacilitiesForAnchors(facs, day.ResearchAnchors(), radiusToNM(day.SearchRadius, day.SearchRadiusUnit))
 			if b, err := json.Marshal(facs); err == nil {
 				briefing.Facilities = model.RawJSON(b)
 			}
@@ -679,9 +763,9 @@ func (h *Handler) TriggerFullVoyageResearch(w http.ResponseWriter, r *http.Reque
 		var redundantDays []redundantDayPair
 		for _, day := range days {
 			var matchedPrimaryID int64
-			if day.DayType != model.DayTypePassagePoint {
+			if day.DayType != model.DayTypePassagePoint && !day.HasStopovers() {
 				for _, p := range primaryDays {
-					if p.DayType != model.DayTypePassagePoint && daysWithin2NM(p, day) {
+					if p.DayType != model.DayTypePassagePoint && !p.HasStopovers() && daysWithin2NM(p, day) {
 						matchedPrimaryID = p.ID
 						break
 					}
@@ -869,11 +953,11 @@ func normalizeStatePlaces(raw json.RawMessage) json.RawMessage {
 
 func buildDayTransitAndTrackPrompt(day *model.VoyageDay, distNM, course float64, hasCourse bool, plannedRouteInfo string) string {
 	var b strings.Builder
+	dateStr := ""
+	if day != nil && !day.TargetDate.IsZero() {
+		dateStr = fmt.Sprintf(" on %s", day.TargetDate.Format("January 2, 2006"))
+	}
 	if day != nil && hasCourse && distNM > 0.1 {
-		dateStr := ""
-		if !day.TargetDate.IsZero() {
-			dateStr = fmt.Sprintf(" on %s", day.TargetDate.Format("January 2, 2006"))
-		}
 		startLoc := day.StartLocationName
 		if startLoc == "" {
 			startLoc = fmt.Sprintf("%.4f, %.4f", day.StartLatitude, day.StartLongitude)
@@ -886,10 +970,34 @@ func buildDayTransitAndTrackPrompt(day *model.VoyageDay, distNM, course float64,
 			startLoc, day.StartLatitude, day.StartLongitude, endLoc, day.EndLatitude, day.EndLongitude, dateStr)
 		fmt.Fprintf(&b, " Straight-line transit distance: %.1f NM on course %.0f° (%s).", distNM, course, bearingToCardinal(course))
 		b.WriteString(" Call ComputePassageTimeline (passing both departure and arrival coordinates) and hydrographic_pilot for BOTH the departure harbor and the destination to evaluate departure tide gates, arrival daylight margins, and night-entry hazards.")
+	} else if day != nil && (day.HasStopovers() || (plannedRouteInfo != "" && distNM > 0.1)) {
+		startLoc := day.PrimaryLocationName()
+		if startLoc == "" {
+			startLoc = fmt.Sprintf("%.4f, %.4f", day.StartLatitude, day.StartLongitude)
+		}
+		fmt.Fprintf(&b, "Round-trip day sail starting and ending at %s (%.4f, %.4f)%s", startLoc, day.StartLatitude, day.StartLongitude, dateStr)
+		if distNM > 0.1 {
+			fmt.Fprintf(&b, " covering %.1f NM along the planned track.", distNM)
+		} else {
+			b.WriteString(".")
+		}
+		b.WriteString(" Call ComputePassageTimeline and hydrographic_pilot for the home harbor, route corridor, and any intermediate stopover(s) to evaluate tide gates, currents, approaches, and daylight return margins.")
+	}
+	if day != nil && day.HasStopovers() {
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString("Intermediate Stopovers planned during this day (MUST be researched in addition to the primary destination):\n")
+		for i, s := range day.Stopovers {
+			fmt.Fprintf(&b, "  %d. %s (Lat: %.4f, Lng: %.4f)\n", i+1, s.Name, s.Latitude, s.Longitude)
+		}
+		b.WriteString("For EACH intermediate stopover above:\n")
+		b.WriteString("- Call facility_discovery with mode \"stop\" centered at that stopover's exact coordinates (passing trip_type \"day_trip\" if this is a day trip) to discover moorings, anchorages, slips, docks, restaurants, cafes, and shore amenities there. Include ALL returned facilities in the output `facilities` array and set `stop_name` on each facility to the stopover's name (and to the primary harbor name for primary-harbor facilities).\n")
+		b.WriteString("- Call hydrographic_pilot (and batch_google_search if needed) for each stopover's entrance approach, holding, mooring rules, depths, tidal currents, and hazards, and cover each stopover explicitly in `pilot_notes` (overview, approach_and_channels, anchorages_and_moorings, and regulations_and_hazards).")
 	}
 	if plannedRouteInfo != "" {
 		if b.Len() > 0 {
-			b.WriteString("\n")
+			b.WriteString("\n\n")
 		}
 		fmt.Fprintf(&b, "Planned Track for this leg:\n%s\n", strings.TrimSpace(plannedRouteInfo))
 		b.WriteString("Compare the course, segment headings, waypoints, hazards, wind/tides/currents, and pilotage guidance against this planned track (rather than only a straight-line course between start and end), and pass the planned route details to hydrographic_pilot.")

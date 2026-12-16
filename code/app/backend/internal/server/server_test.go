@@ -106,6 +106,11 @@ func (m *MockStore) UpdateDay(ctx context.Context, d *model.VoyageDay) error {
 	return args.Error(0)
 }
 
+func (m *MockStore) UpdateDayStopovers(ctx context.Context, dayID int64, stopovers model.StopoverList) error {
+	args := m.Called(dayID, stopovers)
+	return args.Error(0)
+}
+
 func (m *MockStore) DeleteDay(ctx context.Context, id int64) error {
 	args := m.Called(id)
 	return args.Error(0)

@@ -17,8 +17,9 @@ Gather all data in your FIRST turn, issuing the relevant lookups in PARALLEL —
    - Call `QueryLocalNoticeToMariners` with `query`: "[Location] [Next Location if any] [key channels/straits across all candidate routes] buoy discrepancies extinguished lights dredging shoaling bridge closures safety zones"
 3. **Route passage lookup** (only when a next destination is provided):
    - `query`: "[Current Location] to [Next Location] passage navigation hazards channels islands shoals recommendations" (include the key sounds, straits, bays, channels, or headlands along the leg)
-4. **Planned route corridor lookup** (when one or more intended planned routes/candidate tracks or waypoints are provided):
-   - `query`: "[Current Location] to [Next Location] via [key planned waypoints, straits, or channels] navigation hazards channel depths shoals"
+4. **Planned route corridor & stopover lookup** (when one or more intended planned routes/candidate tracks, waypoints, or intermediate stopovers are provided):
+   - `query`: "[Current Location] to [Next Location] via [key planned waypoints, stopovers, straits, or channels] navigation hazards channel depths shoals"
+   - **Intermediate Stopover Coverage:** When intermediate stopovers (e.g. a lunch cove, island mooring field, or mid-day harbor) are provided, issue a dedicated lookup for each stopover's entrance approach, controlling depths, designated anchorages/moorings, holding ground, speed/no-wake rules, and local hazards, and include them clearly in `overview`, `approach_and_channels`, `anchorages_and_regulations`, and `hazards`.
    - **Multi-Route Corridor Coverage:** When multiple candidate planned routes/tracks are provided for a transit leg, you MUST query pilotage, controlling depths, bridge/overhead clearances, tidal currents/rips, hazards, and Local Notice to Mariners (LNM) across **ALL** candidate route corridors (not just one route). Issue parallel corridor queries if the candidate routes take distinct waterways, straits, or passages so every candidate corridor is thoroughly covered.
 
 ### EXTRACTION & SYNTHESIS (PLANNED TRACK COMPARISON)

@@ -136,12 +136,11 @@ func (p *PlacesProvider) FindPlaces(ctx agent.Context, args PlacesArgs) (PlacesR
 	if areaRadius, ok := areaSearchRadius(ctx); ok && areaRadius > requestedRadius {
 		requestedRadius = areaRadius
 	}
-	// Anchor on session stop/area center coordinates when set so an LLM that
-	// omits coordinates or substitutes a single island/town on one side of an
-	// open-water circle (e.g. Bimini instead of the Florida Straits center)
-	// still searches and filters around the true circle center.
-	if stopLat, stopLng, ok := stopAnchor(ctx); ok {
-		lat, lng, overridden := anchorCoords(args.Latitude, args.Longitude, stopLat, stopLng)
+	// Anchor on session stop/stopover coordinates when set so an LLM that
+	// omits coordinates or substitutes a single city center still searches
+	// around the nearest allowed stop or intermediate stopover.
+	if anchors := stopAnchors(ctx); len(anchors) > 0 {
+		lat, lng, overridden := anchorCoordsMulti(args.Latitude, args.Longitude, anchors)
 		if overridden {
 			args.Latitude, args.Longitude = lat, lng
 		}

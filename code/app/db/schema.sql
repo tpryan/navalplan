@@ -72,6 +72,7 @@ CREATE TABLE voyage_day (
     end_longitude FLOAT NOT NULL,
     search_radius INTEGER DEFAULT 5,             -- Default Deep Search (e.g. 5nm)
     search_radius_unit VARCHAR(10) DEFAULT 'nm',
+    stopovers JSONB,
     notes TEXT,
     created_at TIMESTAMP DEFAULT NOW(),
     UNIQUE(voyage_id, target_date)

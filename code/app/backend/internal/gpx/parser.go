@@ -47,9 +47,11 @@ func ParseGPX(data []byte, preferredKind string) ([]ParsedTrack, error) {
 		var pts []Point
 		for _, pt := range r.RoutePoints {
 			pts = append(pts, Point{
-				Lat: pt.Lat,
-				Lng: pt.Lon,
-				Ele: pt.Ele,
+				Lat:  pt.Lat,
+				Lng:  pt.Lon,
+				Ele:  pt.Ele,
+				Name: strings.TrimSpace(pt.Name),
+				Desc: strings.TrimSpace(pt.Desc),
 			})
 		}
 		if len(pts) > 0 {
@@ -83,6 +85,7 @@ func ParseGPX(data []byte, preferredKind string) ([]ParsedTrack, error) {
 					Time:      pt.Time,
 					SpeedKts:  spdKts,
 					CourseDeg: pt.Course,
+					Name:      strings.TrimSpace(pt.Name),
 				})
 			}
 		}
@@ -109,6 +112,8 @@ func ParseGPX(data []byte, preferredKind string) ([]ParsedTrack, error) {
 				Lng:  wpt.Lon,
 				Ele:  wpt.Ele,
 				Time: wpt.Time,
+				Name: strings.TrimSpace(wpt.Name),
+				Desc: strings.TrimSpace(wpt.Desc),
 			})
 		}
 		kind := "planned"
@@ -340,6 +345,12 @@ func BuildGeoJSON(name, kind string, points []Point, distNM float64, start, end 
 		}
 		if pt.CourseDeg != nil {
 			item["course_deg"] = math.Round(*pt.CourseDeg)
+		}
+		if pt.Name != "" {
+			item["name"] = pt.Name
+		}
+		if pt.Desc != "" {
+			item["desc"] = pt.Desc
 		}
 		ptsData[i] = item
 	}

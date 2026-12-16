@@ -1,0 +1,1 @@
+ALTER TABLE voyage_day ADD COLUMN IF NOT EXISTS stopovers JSONB;

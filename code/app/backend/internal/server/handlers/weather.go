@@ -265,6 +265,8 @@ func fetchWeatherForDay(ctx context.Context, day model.VoyageDay) (model.Weather
 	ws.StartWaves = fetchWavePoint(ctx, client, day.StartLatitude, day.StartLongitude, day.TargetDate, day.StartLocationName, day.ID)
 	if lat != day.StartLatitude || lng != day.StartLongitude {
 		ws.EndWaves = fetchWavePoint(ctx, client, lat, lng, day.TargetDate, day.EndLocationName, day.ID)
+	} else if len(day.Stopovers) > 0 && (day.Stopovers[0].Latitude != 0 || day.Stopovers[0].Longitude != 0) {
+		ws.EndWaves = fetchWavePoint(ctx, client, day.Stopovers[0].Latitude, day.Stopovers[0].Longitude, day.TargetDate, day.Stopovers[0].Name, day.ID)
 	}
 
 	applyRepresentativeWaves(&ws)

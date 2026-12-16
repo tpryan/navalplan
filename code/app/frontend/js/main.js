@@ -10,7 +10,7 @@ import { ScoreRing } from './ui/ScoreRing.js';
 import { LookoutBox, normalizeLookoutIcon, deduplicateLookoutAlerts } from './ui/LookoutBox.js';
 import { PilotNotesBox, renderPilotNotesHTML } from './ui/PilotNotesBox.js';
 
-import { announce, displayLocationName, ensureRecommendationsArray, esc, renderReferences, isDayTrip, formatVoyageDateRange, getDebriefStopTitle, generateDebriefsHTML, calculateTimeVariance, isWithinTrackingWindow, classifyFacilityReportCats, formatFacilityLinkLabel, buildStaticMapTrackPathsParam, assignTrackColors, classifyAlertReportCat, parseReportFilterFromLocation, buildReportFilterSearch, applyReportFilterToDOM, groupColocatedStops, findNearbyJoinTargetStop, getDayStartCoords, getDayEndCoords, getDayStartName, getDayEndName, isSameStartAndEnd, isDayStartOnly } from './utils.js';
+import { announce, displayLocationName, ensureRecommendationsArray, esc, renderReferences, isDayTrip, formatVoyageDateRange, getDebriefStopTitle, generateDebriefsHTML, calculateTimeVariance, isWithinTrackingWindow, classifyFacilityReportCats, formatFacilityLinkLabel, buildStaticMapTrackPathsParam, assignTrackColors, classifyAlertReportCat, parseReportFilterFromLocation, buildReportFilterSearch, applyReportFilterToDOM, groupColocatedStops, findNearbyJoinTargetStop, getDayStartCoords, getDayEndCoords, getDayStartName, getDayEndName, isSameStartAndEnd, isDayStartOnly, getDayStopovers, groupFacilitiesByStop } from './utils.js';
 import { MARKER_ACCENTS, MARKER_ICONS, markerAccent, tokenColor, markerColor, accentDot, getIconForWeather, directionToDegrees, getWindScale, getWindArrowSVG } from './tokens.js';
 import { hashString, smoothPolygon, chaikin, getCirclePolygon, nmBetween } from './geometry.js';
 import { getRadarSweepClass } from './animations/RadarSweep.js';
@@ -2879,10 +2879,8 @@ async function executeResearchAll() {
                     if (_fullResProgressES) { _fullResProgressES.close(); _fullResProgressES = null; }
                     clearStopSweeps();
                     isResearchAllRunning = false;
+                    await loadStops();
                     await checkItineraryFullness();
-                    renderItinerary();
-
-                    renderMapStops();
                     showNotification('Research Complete', 'All research tasks have been completed successfully.');
                 } else if (consecutiveErrors > 15) {
                     clearInterval(_fullResPoll); _fullResPoll = null;
@@ -4199,6 +4197,64 @@ function renderItinerary() {
             endpointsWrap.appendChild(makeEndpointBtn('start', startName || 'Select start…', Boolean(startName)));
             endpointsWrap.appendChild(makeEndpointBtn('end', endName || 'Select end…', Boolean(endName)));
             mid.appendChild(endpointsWrap);
+
+            const dayStopovers = stop ? getDayStopovers(stop) : [];
+            if (dayStopovers.length > 0) {
+                const stopoversWrap = document.createElement('div');
+                stopoversWrap.className = 'np-stop-card__stopovers';
+                dayStopovers.forEach((sv, svIdx) => {
+                    const chip = document.createElement('span');
+                    chip.className = 'np-stop-card__stopover-chip';
+
+                    const labelBtn = document.createElement('button');
+                    labelBtn.type = 'button';
+                    labelBtn.className = 'np-stop-card__stopover-label';
+                    labelBtn.title = `Stopover: ${sv.name} (click to view on map or edit)`;
+                    const viaTag = document.createElement('strong');
+                    viaTag.textContent = 'Via:';
+                    const viaName = document.createElement('span');
+                    viaName.textContent = (sv.name || 'Stopover').split(',')[0].trim();
+                    labelBtn.appendChild(viaTag);
+                    labelBtn.appendChild(viaName);
+                    labelBtn.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        if (map && sv.latitude && sv.longitude) {
+                            map.panTo({ lat: sv.latitude, lng: sv.longitude });
+                            if ((map.getZoom() || 0) < 12) map.setZoom(13);
+                        }
+                        openVoyageDayModal(stop, dateStr, dayNum);
+                    });
+
+                    const removeBtn = document.createElement('button');
+                    removeBtn.type = 'button';
+                    removeBtn.className = 'np-stop-card__stopover-remove';
+                    removeBtn.setAttribute('aria-label', `Remove stopover ${sv.name || ''}`);
+                    removeBtn.title = 'Remove stopover';
+                    removeBtn.textContent = '×';
+                    removeBtn.addEventListener('click', async (e) => {
+                        e.stopPropagation();
+                        const remaining = dayStopovers.filter((_, idx) => idx !== svIdx);
+                        try {
+                            const updated = await API.updateDay(stop.id, {
+                                ...stop,
+                                stopovers: remaining
+                            });
+                            const sIdx = currentStops.findIndex(s => s.id === stop.id);
+                            if (sIdx !== -1) currentStops[sIdx] = updated;
+                            renderItinerary();
+                            await renderMapStops();
+                        } catch (err) {
+                            console.error(err);
+                            showNotification('Error', 'Failed to remove stopover');
+                        }
+                    });
+
+                    chip.appendChild(labelBtn);
+                    chip.appendChild(removeBtn);
+                    stopoversWrap.appendChild(chip);
+                });
+                mid.appendChild(stopoversWrap);
+            }
         }
         el.appendChild(mid);
 
@@ -4437,8 +4493,8 @@ async function handleResearchClick(stop, button) {
                     if (_stopProgressES) { _stopProgressES.close(); _stopProgressES = null; }
                     clearStopSweeps();
                     button.innerHTML = originalContent;
+                    await loadStops();
                     showBriefing(b);
-                    renderMapStops();
                 }
             } catch (ignore) { /* keep polling */ }
         }, 3000);
@@ -5022,10 +5078,10 @@ async function showBriefing(briefing, doPushState = true, options = {}) {
         facilHeader.innerHTML = '<span class="material-symbols-outlined">warehouse</span> Facilities';
         facilSec.appendChild(facilHeader);
 
-        const facilList = document.createElement('ul');
-        facilList.className = 'facility-list';
+        const primaryName = stop ? getDayEndName(stop) : '';
+        const { grouped, groups } = groupFacilitiesByStop(facilities, primaryName);
 
-        facilities.forEach(f => {
+        const renderFacilityItem = (f) => {
             const accent = markerAccent(f.type);
             const tl = (f.type || '').toLowerCase();
             let icon = 'place';
@@ -5044,7 +5100,6 @@ async function showBriefing(briefing, doPushState = true, options = {}) {
             li.className = 'facility-item np-facility-briefing-item';
             li.style.setProperty('--accent', `var(--${accent})`);
 
-            // ── Row 1: icon + name + type badge ──────────────────────────────
             const header = document.createElement('div');
             header.className = 'np-facility-briefing-item__header';
 
@@ -5066,7 +5121,6 @@ async function showBriefing(briefing, doPushState = true, options = {}) {
             header.appendChild(badge);
             li.appendChild(header);
 
-            // ── Row 2: address ────────────────────────────────────────────────
             const address = f.address || (f.details && typeof f.details === 'object' && f.details.address);
             if (address) {
                 const addr = document.createElement('p');
@@ -5075,7 +5129,6 @@ async function showBriefing(briefing, doPushState = true, options = {}) {
                 li.appendChild(addr);
             }
 
-            // ── Row 3: description / string details ───────────────────────────
             if (typeof f.details === 'string') {
                 const desc = document.createElement('p');
                 desc.className = 'np-facility-briefing-item__desc';
@@ -5083,7 +5136,6 @@ async function showBriefing(briefing, doPushState = true, options = {}) {
                 li.appendChild(desc);
             }
 
-            // ── Row 4: rating + website + other tiles ─────────────────────────
             if (f.details && typeof f.details === 'object') {
                 const starHtml = (r) => '★'.repeat(Math.round(r)) + '☆'.repeat(5 - Math.round(r));
                 const tiles = document.createElement('div');
@@ -5098,7 +5150,6 @@ async function showBriefing(briefing, doPushState = true, options = {}) {
                     stat.textContent = f.business_status.replace(/_/g, ' ');
                     tiles.appendChild(stat);
                 }
-                // Remaining structured detail tiles (skip address — already shown above)
                 Object.entries(f.details).forEach(([k, v]) => {
                     if (k === 'address' || !v) return;
                     const sv = String(v).toLowerCase().trim();
@@ -5108,7 +5159,6 @@ async function showBriefing(briefing, doPushState = true, options = {}) {
                 if (tiles.children.length > 0) li.appendChild(tiles);
             }
 
-            // ── Website link ──────────────────────────────────────────────────
             const website = f.website || (f.details && typeof f.details === 'object' && f.details.website);
             if (website) {
                 const link = document.createElement('a');
@@ -5120,7 +5170,6 @@ async function showBriefing(briefing, doPushState = true, options = {}) {
                 li.appendChild(link);
             }
 
-            // ── References ────────────────────────────────────────────────────
             if (f.references && f.references.length > 0) {
                 const refs = document.createElement('div');
                 refs.className = 'ref-link';
@@ -5128,10 +5177,33 @@ async function showBriefing(briefing, doPushState = true, options = {}) {
                 li.appendChild(refs);
             }
 
-            facilList.appendChild(li);
+            return li;
+        };
+
+        groups.forEach(g => {
+            const groupWrap = document.createElement('div');
+            groupWrap.className = 'np-facilities-group';
+            if (grouped && g.stopName) {
+                const groupTitle = document.createElement('h4');
+                groupTitle.className = 'np-facilities-group__title';
+                const label = document.createElement('span');
+                label.textContent = g.stopName;
+                groupTitle.appendChild(label);
+                if (g.isStopover) {
+                    const pill = document.createElement('span');
+                    pill.className = 'np-facilities-group__pill';
+                    pill.textContent = 'Via Stopover';
+                    groupTitle.appendChild(pill);
+                }
+                groupWrap.appendChild(groupTitle);
+            }
+            const facilList = document.createElement('ul');
+            facilList.className = 'facility-list';
+            g.facilities.forEach(f => facilList.appendChild(renderFacilityItem(f)));
+            groupWrap.appendChild(facilList);
+            facilSec.appendChild(groupWrap);
         });
 
-        facilSec.appendChild(facilList);
         sections.appendChild(facilSec);
     }
 
@@ -5241,8 +5313,8 @@ async function redoBriefing(oldBriefing, btn) {
                         clearInterval(poll);
                         if (redoProgressES) { redoProgressES.close(); redoProgressES = null; }
                         btn.disabled = false;
+                        await loadStops();
                         showBriefing(b); // Re-render with new data
-                        renderMapStops();
                     }
                 }
             } catch (ignore) { }
@@ -5491,6 +5563,155 @@ function openVoyageDayModal(stop, dateStr, dayNum = 1) {
 
     document.getElementById('voyage-day-notes').value = stop?.notes || '';
 
+    // ── Editable Intermediate Stopovers (Via) ───────────────────────────────
+    let draftStopovers = getDayStopovers(stop).map(s => ({ ...s }));
+    const stopoversListEl = document.getElementById('voyage-day-stopovers-list');
+    const btnAddStopover = document.getElementById('btn-day-add-stopover');
+    const btnDetectStopovers = document.getElementById('btn-day-detect-stopovers');
+
+    const geocodeStopoverRow = async (sv, latInput, lngInput) => {
+        const addr = (sv.name || '').trim();
+        if (!addr) return;
+        try {
+            const { Geocoder } = await importLibrary('geocoding');
+            const geocoder = new Geocoder();
+            const res = await geocoder.geocode({ address: addr });
+            if (res.results && res.results.length > 0) {
+                const loc = res.results[0].geometry.location;
+                sv.latitude = loc.lat();
+                sv.longitude = loc.lng();
+                sv.precise_location = res.results[0].formatted_address || addr;
+                if (latInput) latInput.value = sv.latitude;
+                if (lngInput) lngInput.value = sv.longitude;
+            }
+        } catch (_) {}
+    };
+
+    const renderDraftStopovers = () => {
+        if (!stopoversListEl) return;
+        stopoversListEl.innerHTML = '';
+        if (draftStopovers.length === 0) {
+            const empty = document.createElement('p');
+            empty.className = 'np-stopover-editor__empty';
+            empty.textContent = 'No intermediate stopovers yet. Add one manually or detect from uploaded tracks.';
+            stopoversListEl.appendChild(empty);
+            return;
+        }
+        draftStopovers.forEach((sv, idx) => {
+            const row = document.createElement('div');
+            row.className = 'np-stopover-editor__row';
+
+            const top = document.createElement('div');
+            top.className = 'np-stopover-editor__row-top';
+
+            const nameInput = document.createElement('input');
+            nameInput.type = 'text';
+            nameInput.className = 'np-stopover-editor__name';
+            nameInput.placeholder = 'Cove, mooring, or harbor name (e.g. Ayala Cove)';
+            nameInput.value = sv.name || '';
+            nameInput.setAttribute('aria-label', `Stopover ${idx + 1} name`);
+
+            const badge = document.createElement('span');
+            const isTrackSrc = sv.source === 'track';
+            badge.className = `np-stopover-editor__badge${isTrackSrc ? ' np-stopover-editor__badge--track' : ''}`;
+            badge.textContent = isTrackSrc ? 'Track' : 'Manual';
+
+            const removeBtn = document.createElement('button');
+            removeBtn.type = 'button';
+            removeBtn.className = 'btn-icon text-danger';
+            removeBtn.title = 'Remove stopover';
+            removeBtn.setAttribute('aria-label', `Remove stopover ${sv.name || idx + 1}`);
+            removeBtn.innerHTML = '<span class="material-symbols-outlined" aria-hidden="true">close</span>';
+            removeBtn.onclick = () => {
+                draftStopovers.splice(idx, 1);
+                renderDraftStopovers();
+            };
+
+            top.appendChild(nameInput);
+            top.appendChild(badge);
+            top.appendChild(removeBtn);
+
+            const coordsRow = document.createElement('div');
+            coordsRow.className = 'np-stopover-editor__coords';
+
+            const latInput = document.createElement('input');
+            latInput.type = 'number';
+            latInput.step = 'any';
+            latInput.placeholder = 'Lat';
+            latInput.value = sv.latitude ?? '';
+            latInput.setAttribute('aria-label', `Stopover ${idx + 1} latitude`);
+
+            const lngInput = document.createElement('input');
+            lngInput.type = 'number';
+            lngInput.step = 'any';
+            lngInput.placeholder = 'Lng';
+            lngInput.value = sv.longitude ?? '';
+            lngInput.setAttribute('aria-label', `Stopover ${idx + 1} longitude`);
+
+            nameInput.oninput = () => {
+                sv.name = nameInput.value;
+            };
+            nameInput.onchange = () => {
+                sv.name = nameInput.value.trim();
+                if (!latInput.value || !lngInput.value) {
+                    geocodeStopoverRow(sv, latInput, lngInput);
+                }
+            };
+            latInput.oninput = () => {
+                const v = parseFloat(latInput.value);
+                sv.latitude = Number.isFinite(v) ? v : 0;
+            };
+            lngInput.oninput = () => {
+                const v = parseFloat(lngInput.value);
+                sv.longitude = Number.isFinite(v) ? v : 0;
+            };
+
+            coordsRow.appendChild(latInput);
+            coordsRow.appendChild(lngInput);
+            row.appendChild(top);
+            row.appendChild(coordsRow);
+            stopoversListEl.appendChild(row);
+        });
+    };
+    renderDraftStopovers();
+
+    if (btnAddStopover) {
+        btnAddStopover.onclick = () => {
+            draftStopovers.push({ name: '', precise_location: '', latitude: '', longitude: '', source: 'manual' });
+            renderDraftStopovers();
+            const inputs = stopoversListEl?.querySelectorAll('.np-stopover-editor__name');
+            if (inputs && inputs.length > 0) inputs[inputs.length - 1].focus();
+        };
+    }
+
+    if (btnDetectStopovers) {
+        btnDetectStopovers.classList.toggle('hidden', !stop?.id);
+        btnDetectStopovers.onclick = async () => {
+            if (!stop?.id) return;
+            const orig = btnDetectStopovers.innerHTML;
+            btnDetectStopovers.disabled = true;
+            btnDetectStopovers.innerHTML = '<span class="material-symbols-outlined spin icon-align" aria-hidden="true">sync</span> Detecting…';
+            try {
+                const updated = await API.detectDayStopovers(stop.id);
+                const idx = currentStops.findIndex(s => String(s.id) === String(stop.id));
+                if (idx !== -1) currentStops[idx] = updated;
+                draftStopovers = getDayStopovers(updated).map(s => ({ ...s }));
+                renderDraftStopovers();
+                renderItinerary();
+                await renderMapStops();
+                if (draftStopovers.length === 0) {
+                    showNotification('No Stopovers Found', 'No intermediate stopovers were detected along the uploaded tracks for this day. You can add one manually with "Add Via".');
+                }
+            } catch (err) {
+                console.error(err);
+                showNotification('Error', err.message || 'Failed to detect stopovers from tracks');
+            } finally {
+                btnDetectStopovers.disabled = false;
+                btnDetectStopovers.innerHTML = orig;
+            }
+        };
+    }
+
     const endGroup = document.getElementById('voyage-day-end-group');
     const syncEndGroupVisibility = () => {
         const isSameLocType = typeSelect && (typeSelect.value === 'day_trip' || typeSelect.value === 'lay_day');
@@ -5597,6 +5818,28 @@ function openVoyageDayModal(stop, dateStr, dayNum = 1) {
         const eName = isSameLoc ? sName : document.getElementById('voyage-day-end-name').value.trim();
         const ePrecise = isSameLoc ? sPrecise : (document.getElementById('voyage-day-end-precise').value.trim() || eName);
 
+        const normalizedStopovers = [];
+        for (const sv of draftStopovers) {
+            const svName = (sv.name || '').trim();
+            let svLat = parseFloat(sv.latitude);
+            let svLng = parseFloat(sv.longitude);
+            if (svName && (!Number.isFinite(svLat) || !Number.isFinite(svLng))) {
+                await geocodeStopoverRow(sv, null, null);
+                svLat = parseFloat(sv.latitude);
+                svLng = parseFloat(sv.longitude);
+            }
+            if (!Number.isFinite(svLat) || !Number.isFinite(svLng)) continue;
+            if (svLat === 0 && svLng === 0) continue;
+            normalizedStopovers.push({
+                name: svName || `Stopover (${svLat.toFixed(3)}, ${svLng.toFixed(3)})`,
+                precise_location: (sv.precise_location || '').trim(),
+                latitude: svLat,
+                longitude: svLng,
+                source: sv.source || 'manual',
+                track_id: sv.track_id || ''
+            });
+        }
+
         const payload = {
             target_date: (document.getElementById('voyage-day-date').value || dateStr) + 'T00:00:00Z',
             day_type: dayTypeVal,
@@ -5614,6 +5857,7 @@ function openVoyageDayModal(stop, dateStr, dayNum = 1) {
             longitude: eLng,
             search_radius: stop?.search_radius || 5,
             search_radius_unit: stop?.search_radius_unit || 'nm',
+            stopovers: normalizedStopovers,
             notes: document.getElementById('voyage-day-notes').value || ''
         };
 
@@ -6160,13 +6404,91 @@ async function initMap() {
             markers.push(marker);
         });
 
-    // Fetch and Draw Facilities — combine badge counts for co-located stop groups
+        // Draw intermediate Via / Stopover pins for each day
+        sortedStops.forEach((day, idx) => {
+            const stopovers = getDayStopovers(day);
+            stopovers.forEach((sv) => {
+                if (!sv.latitude && !sv.longitude) return;
+                const svLabel = sv.name || 'Stopover';
+                const svPos = { lat: sv.latitude, lng: sv.longitude };
+                const svPinEl = MapPin({
+                    n: 'V',
+                    accent: 'amber',
+                    label: `Via Stopover: ${svLabel}`
+                });
+                const svMarker = new AdvancedMarkerElement({
+                    map: map,
+                    position: svPos,
+                    content: svPinEl,
+                    title: `Via: ${svLabel}`,
+                    zIndex: 98
+                });
+                svMarker.addListener('gmp-click', () => {
+                    if (activeInfoWindow) activeInfoWindow.close();
+                    const dStr = day.target_date
+                        ? new Date(day.target_date).toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' })
+                        : '';
+                    const sub = dStr ? `Day ${idx + 1} (${dStr}) · Intermediate stopover` : `Day ${idx + 1} · Intermediate stopover`;
+                    activeInfoWindow = new InfoWindow({
+                        content: `<div class="np-map-infowindow"><strong>Via: ${esc(svLabel)}</strong><div class="np-map-infowindow__sub">${esc(sub)}</div></div>`
+                    });
+                    activeInfoWindow.open(map, svMarker);
+                });
+                markers.push(svMarker);
+            });
+        });
+
+    // Fetch and Draw Facilities — cluster independently per primary stop group AND per stopover anchor
     (async () => {
         for (const group of stopGroups) {
             try {
-                const groupMarkers = [];
                 const seenPinCoordKeys = new Set();
-                let combinedTotalCount = 0;
+                const anchorBuckets = [
+                    {
+                        position: group.position,
+                        label: getDayEndName(group.primaryStop),
+                        isWidePin: Boolean(group.includesTripStart || group.items.length > 1),
+                        titleSuffix: group.items.length > 1 ? ` (Stops ${group.items.map(it => it.stopNumber).join(' & ')})` : '',
+                        markers: [],
+                        totalCount: 0,
+                    }
+                ];
+
+                for (const item of group.items) {
+                    const dayStopovers = getDayStopovers(item.stop);
+                    for (const sv of dayStopovers) {
+                        if (!sv.latitude && !sv.longitude) continue;
+                        const exists = anchorBuckets.some(ab => {
+                            const d = nmBetween(ab.position, { lat: sv.latitude, lng: sv.longitude });
+                            return d != null && d <= 0.5;
+                        });
+                        if (!exists) {
+                            anchorBuckets.push({
+                                position: { lat: sv.latitude, lng: sv.longitude },
+                                label: sv.name || 'Stopover',
+                                isWidePin: false,
+                                titleSuffix: ' (Via Stopover)',
+                                markers: [],
+                                totalCount: 0,
+                            });
+                        }
+                    }
+                }
+
+                const pickBucketForFacility = (f) => {
+                    if (anchorBuckets.length === 1) return anchorBuckets[0];
+                    const fPos = { lat: f.latitude, lng: f.longitude };
+                    let best = anchorBuckets[0];
+                    let bestDist = nmBetween(best.position, fPos) ?? 1e9;
+                    for (let i = 1; i < anchorBuckets.length; i++) {
+                        const d = nmBetween(anchorBuckets[i].position, fPos) ?? 1e9;
+                        if (d < bestDist) {
+                            bestDist = d;
+                            best = anchorBuckets[i];
+                        }
+                    }
+                    return best;
+                };
 
                 for (const item of group.items) {
                     const stop = item.stop;
@@ -6174,7 +6496,8 @@ async function initMap() {
                     if (b && Array.isArray(b.facilities)) {
                         b.facilities.forEach(f => {
                             if (f.latitude && f.longitude) {
-                                combinedTotalCount++;
+                                const bucket = pickBucketForFacility(f);
+                                bucket.totalCount++;
                                 const type = (f.type || '').toLowerCase();
                                 const filterKey = type.includes('anchor') ? 'anchorage'
                                     : (type.includes('marina') || type.includes('yacht') || type.includes('launch') || type.includes('ramp')) ? 'marina'
@@ -6210,30 +6533,27 @@ async function initMap() {
                                     showFacilityInfoWindow(f, fMarker, accent);
                                 });
                                 facilityMarkers.push({ marker: fMarker, type: filterKey });
-                                groupMarkers.push({ marker: fMarker, type: filterKey });
+                                bucket.markers.push({ marker: fMarker, type: filterKey });
                             }
                         });
                     }
                 }
 
-                if (combinedTotalCount > 0) {
-                    const pos = group.position;
-                    const locLabel = getDayEndName(group.primaryStop);
-                    const stopNums = group.items.map(it => it.stopNumber);
-                    const titleSuffix = stopNums.length > 1 ? ` (Stops ${stopNums.join(' & ')})` : '';
-                    const isWidePin = Boolean(group.includesTripStart || group.items.length > 1);
-                    const clusterMarker = new AdvancedMarkerElement({
-                        map: null, // visibility managed by applyFacilityClustering()
-                        position: pos,
-                        content: facilityClusterBubble(combinedTotalCount, isWidePin),
-                        title: `${combinedTotalCount} facilities near ${locLabel}${titleSuffix}`,
-                        zIndex: 106,
-                    });
-                    clusterMarker.addListener('gmp-click', () => {
-                        map.panTo(pos);
-                        map.setZoom(Math.max((map.getZoom() || 0) + 2, FACILITY_CLUSTER_ZOOM));
-                    });
-                    facilityClusters.push({ position: pos, clusterMarker, markers: groupMarkers });
+                for (const bucket of anchorBuckets) {
+                    if (bucket.totalCount > 0) {
+                        const clusterMarker = new AdvancedMarkerElement({
+                            map: null, // visibility managed by applyFacilityClustering()
+                            position: bucket.position,
+                            content: facilityClusterBubble(bucket.totalCount, bucket.isWidePin),
+                            title: `${bucket.totalCount} facilities near ${bucket.label}${bucket.titleSuffix}`,
+                            zIndex: 106,
+                        });
+                        clusterMarker.addListener('gmp-click', () => {
+                            map.panTo(bucket.position);
+                            map.setZoom(Math.max((map.getZoom() || 0) + 2, FACILITY_CLUSTER_ZOOM));
+                        });
+                        facilityClusters.push({ position: bucket.position, clusterMarker, markers: bucket.markers });
+                    }
                 }
             } catch (err) {
                 // Ignore errors
@@ -6713,13 +7033,41 @@ function renderTracksList() {
     if (!container) return;
 
     const debriefAllBtn = document.getElementById('btn-debrief-all-tracks');
+    const detectStopoversBtn = document.getElementById('btn-detect-track-stopovers');
 
     if (!currentTracks || currentTracks.length === 0) {
         container.innerHTML = '<p class="font-sm text-gray">No tracks uploaded yet for this voyage.</p>';
         if (countBadge) countBadge.textContent = '0 tracks';
         if (debriefAllBtn) debriefAllBtn.classList.add('hidden');
+        if (detectStopoversBtn) detectStopoversBtn.classList.add('hidden');
         renderDebriefCard(null);
         return;
+    }
+
+    if (detectStopoversBtn) {
+        detectStopoversBtn.classList.remove('hidden');
+        detectStopoversBtn.onclick = async () => {
+            if (!currentVoyage) return;
+            const orig = detectStopoversBtn.innerHTML;
+            detectStopoversBtn.disabled = true;
+            detectStopoversBtn.innerHTML = '<span class="material-symbols-outlined spin icon-align font-sm" aria-hidden="true">sync</span> Detecting…';
+            try {
+                const updatedDays = await API.detectVoyageStopovers(currentVoyage.id);
+                await loadStops();
+                const foundCount = (updatedDays || []).reduce((sum, d) => sum + getDayStopovers(d).length, 0);
+                showNotification(
+                    foundCount > 0 ? 'Stopovers Detected' : 'No Stopovers Found',
+                    foundCount > 0
+                        ? `Found ${foundCount} intermediate stopover${foundCount === 1 ? '' : 's'} along your uploaded tracks. Review the Via chips in the itinerary, then click Re-run Stop Research to include them in the report.`
+                        : 'No intermediate stopovers were detected along your tracks. You can still add Via stopovers manually from any day\'s Edit modal.'
+                );
+            } catch (err) {
+                showNotification('Error', err.message || 'Failed to detect stopovers from tracks');
+            } finally {
+                detectStopoversBtn.disabled = false;
+                detectStopoversBtn.innerHTML = orig;
+            }
+        };
     }
 
     if (countBadge) countBadge.textContent = `${currentTracks.length} track${currentTracks.length === 1 ? '' : 's'}`;
@@ -6967,6 +7315,7 @@ async function handleTrackUpload(e) {
         showNotification('Track Uploaded', `Successfully imported ${file.name}`);
         form.reset();
         await loadAndRenderTracks(currentVoyage.id);
+        await loadStops();
         renderTracksList();
         await captureAndUploadMap(currentVoyage.id);
     } catch (err) {
@@ -8959,6 +9308,11 @@ function generateReportHTML(voyage, stops, briefings, guide, recommendations, ha
                         <div>
                             <div class="np-report-stop__title">${DOMPurify.sanitize(dayHeaderTitle)}</div>
                             ${dateStr ? `<div class="np-report-stop__date">${dateStr}</div>` : ''}
+                            ${(() => {
+                                const svs = getDayStopovers(stop);
+                                if (svs.length === 0) return '';
+                                return `<div class="np-report-stopovers">${svs.map(sv => `<span class="np-report-stopover-badge">Via: ${esc(sv.name || 'Stopover')}</span>`).join('')}</div>`;
+                            })()}
                         </div>
                     </div>
             `;
@@ -8970,10 +9324,10 @@ function generateReportHTML(voyage, stops, briefings, guide, recommendations, ha
                 if (w.temp_max_f) html += `<div class="np-weather-tile" style="--accent:var(--amber)"><div class="np-weather-tile__label">Temp</div><div class="np-weather-tile__value">${Math.round(w.temp_max_f)}°F</div></div>`;
                 if (w.wind_speed_kt) html += `<div class="np-weather-tile" style="--accent:var(--teal)"><div class="np-weather-tile__label">Wind</div><div class="np-weather-tile__value">${w.wind_speed_kt} kt</div></div>`;
                 // Each end of the day is reported separately; a stationary day
-                // sends only start_waves.
+                // sends only start_waves unless an intermediate stopover adds end_waves.
                 const reportWavePoints = [];
-                if (w.start_waves) reportWavePoints.push([w.end_waves ? 'Waves (start)' : 'Waves', w.start_waves]);
-                if (w.end_waves) reportWavePoints.push([w.start_waves ? 'Waves (end)' : 'Waves', w.end_waves]);
+                if (w.start_waves) reportWavePoints.push([w.end_waves ? (w.start_waves.location_name ? `Waves (${esc(w.start_waves.location_name.split(',')[0])})` : 'Waves (start)') : 'Waves', w.start_waves]);
+                if (w.end_waves) reportWavePoints.push([w.start_waves ? (w.end_waves.location_name ? `Waves (${esc(w.end_waves.location_name.split(',')[0])})` : 'Waves (end)') : 'Waves', w.end_waves]);
                 if (reportWavePoints.length) {
                     for (const [label, wp] of reportWavePoints) {
                         if (wp.unavailable) {
@@ -9079,24 +9433,30 @@ function generateReportHTML(voyage, stops, briefings, guide, recommendations, ha
             if (isReturnStop) {
                 html += `<p class="np-caption" data-report-cats="all navigation amenities" style="font-style:italic">Facilities omitted — return to starting area.</p>`;
             } else if (b.facilities && b.facilities.length > 0) {
+                const { grouped: facsGrouped, groups: facGroups } = groupFacilitiesByStop(b.facilities, getDayEndName(stop));
                 html += `<div class="np-facilities-wrapper np-report-item--non-sailing" data-report-cats="all navigation amenities">`;
                 html += `<span class="np-facilities-header">Facilities</span>`;
-                b.facilities.forEach(f => {
-                    const fa = markerAccent(f.type);
-                    const fCats = classifyFacilityReportCats(f.type);
-                    const desc = typeof f.details === 'string' ? f.details : (f.details?.description || '');
-                    const address = f.address || (typeof f.details === 'object' && f.details?.address) || '';
-                    html += `<div class="np-facility-report-card" data-report-cats="${fCats}" data-facility-type="${esc(f.type || 'Facility')}" style="--accent:var(--${fa})">
-                        <div class="np-facility-report-card__header">
-                            <span class="np-facility-report-card__name">${esc(f.name)}</span>
-                            <span class="np-facility-report-card__badge">${esc(f.type || 'Facility')}</span>
-                        </div>
-                        ${address ? `<p class="np-facility-report-card__address">${esc(address)}</p>` : ''}
-                        ${desc ? `<p class="np-facility-report-card__desc">${esc(desc)}</p>` : ''}
-                        ${f.rating ? `<p class="np-facility-report-card__rating">${'★'.repeat(Math.round(f.rating))}${'☆'.repeat(5-Math.round(f.rating))} ${f.rating.toFixed(1)}</p>` : ''}
-                        ${f.website ? `<a href="${f.website}" target="_blank" rel="noopener noreferrer" class="np-facility-report-card__website">${esc(formatFacilityLinkLabel(f.website))}</a>` : ''}
-                        ${renderReferences(f.references)}
-                    </div>`;
+                facGroups.forEach(fg => {
+                    if (facsGrouped && fg.stopName) {
+                        html += `<h4 class="np-facilities-group__title">${esc(fg.stopName)}${fg.isStopover ? ' <span class="np-facilities-group__pill">Via Stopover</span>' : ''}</h4>`;
+                    }
+                    fg.facilities.forEach(f => {
+                        const fa = markerAccent(f.type);
+                        const fCats = classifyFacilityReportCats(f.type);
+                        const desc = typeof f.details === 'string' ? f.details : (f.details?.description || '');
+                        const address = f.address || (typeof f.details === 'object' && f.details?.address) || '';
+                        html += `<div class="np-facility-report-card" data-report-cats="${fCats}" data-facility-type="${esc(f.type || 'Facility')}" style="--accent:var(--${fa})">
+                            <div class="np-facility-report-card__header">
+                                <span class="np-facility-report-card__name">${esc(f.name)}</span>
+                                <span class="np-facility-report-card__badge">${esc(f.type || 'Facility')}</span>
+                            </div>
+                            ${address ? `<p class="np-facility-report-card__address">${esc(address)}</p>` : ''}
+                            ${desc ? `<p class="np-facility-report-card__desc">${esc(desc)}</p>` : ''}
+                            ${f.rating ? `<p class="np-facility-report-card__rating">${'★'.repeat(Math.round(f.rating))}${'☆'.repeat(5-Math.round(f.rating))} ${f.rating.toFixed(1)}</p>` : ''}
+                            ${f.website ? `<a href="${f.website}" target="_blank" rel="noopener noreferrer" class="np-facility-report-card__website">${esc(formatFacilityLinkLabel(f.website))}</a>` : ''}
+                            ${renderReferences(f.references)}
+                        </div>`;
+                    });
                 });
                 html += `</div>`;
             }

@@ -152,6 +152,7 @@ func TestListVoyageTracks(t *testing.T) {
 		mockStore.On("ListVoyageTracks", voyageID).Return([]model.VoyageTrack{
 			{ID: "track-123", VoyageID: voyageID, Kind: "planned", Name: "Leg 1"},
 		}, nil)
+		mockStore.On("ListDays", voyageID, 100, 0).Return([]model.VoyageDay{}, nil)
 
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/voyages/10/track", nil)
 		req.SetPathValue("id", "10")

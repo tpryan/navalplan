@@ -18,6 +18,7 @@ const dayColumns = `
 	COALESCE(end_precise_location, '') AS end_precise_location,
 	end_latitude, end_longitude,
 	search_radius, search_radius_unit,
+	stopovers,
 	COALESCE(notes, '') AS notes,
 	created_at
 `
@@ -40,13 +41,13 @@ func (db *DB) CreateDay(ctx context.Context, d *model.VoyageDay) error {
 			voyage_id, target_date, day_type,
 			start_location_name, start_precise_location, start_latitude, start_longitude,
 			end_location_name, end_precise_location, end_latitude, end_longitude,
-			search_radius, search_radius_unit, notes
+			search_radius, search_radius_unit, stopovers, notes
 		)
 		VALUES (
 			:voyage_id, :target_date, :day_type,
 			:start_location_name, :start_precise_location, :start_latitude, :start_longitude,
 			:end_location_name, :end_precise_location, :end_latitude, :end_longitude,
-			:search_radius, :search_radius_unit, :notes
+			:search_radius, :search_radius_unit, :stopovers, :notes
 		)
 		RETURNING id, created_at`
 	rows, err := db.NamedQueryContext(ctx, query, d)
@@ -85,9 +86,16 @@ func (db *DB) UpdateDay(ctx context.Context, d *model.VoyageDay) error {
 		    end_longitude = :end_longitude,
 		    search_radius = :search_radius,
 		    search_radius_unit = :search_radius_unit,
+		    stopovers = :stopovers,
 		    notes = :notes
 		WHERE id = :id`
 	_, err := db.NamedExecContext(ctx, query, d)
+	return err
+}
+
+func (db *DB) UpdateDayStopovers(ctx context.Context, dayID int64, stopovers model.StopoverList) error {
+	query := `UPDATE voyage_day SET stopovers = $2 WHERE id = $1`
+	_, err := db.ExecContext(ctx, query, dayID, stopovers)
 	return err
 }
 

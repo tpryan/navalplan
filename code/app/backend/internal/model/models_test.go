@@ -109,3 +109,106 @@ func TestRawJSON_Scan(t *testing.T) {
 		assert.Equal(t, "type assertion to []byte failed", err.Error())
 	})
 }
+
+func TestStopoverList_ValueAndScan(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    model.StopoverList
+		wantNil  bool
+		wantLen  int
+		wantName string
+	}{
+		{name: "nil list persists as NULL", input: nil, wantNil: true},
+		{name: "empty non-nil list persists as empty JSON array", input: model.StopoverList{}, wantNil: false, wantLen: 0},
+		{
+			name: "populated stopovers round-trip",
+			input: model.StopoverList{
+				{Name: "Ayala Cove", Latitude: 37.8705, Longitude: -122.4345, Source: "track"},
+			},
+			wantNil:  false,
+			wantLen:  1,
+			wantName: "Ayala Cove",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			val, err := tc.input.Value()
+			assert.NoError(t, err)
+			if tc.wantNil {
+				assert.Nil(t, val)
+			} else {
+				assert.NotNil(t, val)
+			}
+			var scanned model.StopoverList
+			assert.NoError(t, scanned.Scan(val))
+			if tc.wantNil {
+				assert.Nil(t, scanned)
+			} else {
+				assert.NotNil(t, scanned)
+				assert.Len(t, scanned, tc.wantLen)
+				if tc.wantName != "" {
+					assert.Equal(t, tc.wantName, scanned[0].Name)
+				}
+			}
+		})
+	}
+}
+
+func TestVoyageDay_ResearchAnchors(t *testing.T) {
+	tests := []struct {
+		name      string
+		day       model.VoyageDay
+		wantNames []string
+	}{
+		{
+			name: "primary destination only when no stopovers",
+			day: model.VoyageDay{
+				StartLocationName: "Richmond",
+				StartLatitude:     37.9070,
+				StartLongitude:    -122.3820,
+				EndLocationName:   "Richmond",
+				EndLatitude:       37.9070,
+				EndLongitude:      -122.3820,
+			},
+			wantNames: []string{"Richmond"},
+		},
+		{
+			name: "primary destination plus Ayala Cove stopover",
+			day: model.VoyageDay{
+				StartLocationName: "Richmond",
+				StartLatitude:     37.9070,
+				StartLongitude:    -122.3820,
+				EndLocationName:   "Richmond",
+				EndLatitude:       37.9070,
+				EndLongitude:      -122.3820,
+				Stopovers: model.StopoverList{
+					{Name: "Ayala Cove", Latitude: 37.8705, Longitude: -122.4345, Source: "track"},
+				},
+			},
+			wantNames: []string{"Richmond", "Ayala Cove"},
+		},
+		{
+			name: "stopover colocated with primary destination is deduplicated",
+			day: model.VoyageDay{
+				EndLocationName: "Richmond",
+				EndLatitude:     37.9070,
+				EndLongitude:    -122.3820,
+				Stopovers: model.StopoverList{
+					{Name: "Brickyard Cove", Latitude: 37.9072, Longitude: -122.3822, Source: "track"},
+					{Name: "Ayala Cove", Latitude: 37.8705, Longitude: -122.4345, Source: "track"},
+				},
+			},
+			wantNames: []string{"Richmond", "Ayala Cove"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			anchors := tc.day.ResearchAnchors()
+			gotNames := make([]string, len(anchors))
+			for i, a := range anchors {
+				gotNames[i] = a.Name
+			}
+			assert.Equal(t, tc.wantNames, gotNames)
+		})
+	}
+}

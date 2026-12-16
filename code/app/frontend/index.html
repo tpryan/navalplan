@@ -310,6 +310,24 @@
           </div>
         </div>
 
+        <section id="voyage-day-stopovers-section" class="form-group np-stopover-editor" aria-label="Intermediate stopovers">
+          <div class="np-stopover-editor__header">
+            <label class="m-0">Intermediate Stopovers (Via)</label>
+            <div class="np-stopover-editor__actions">
+              <button type="button" id="btn-day-detect-stopovers" class="btn secondary btn-sm" title="Detect intermediate stops from uploaded GPX tracks">
+                <span class="material-symbols-outlined icon-align" aria-hidden="true">route</span>
+                Detect from Tracks
+              </button>
+              <button type="button" id="btn-day-add-stopover" class="btn secondary btn-sm" title="Add an intermediate stopover">
+                <span class="material-symbols-outlined icon-align" aria-hidden="true">add_location_alt</span>
+                Add Via
+              </button>
+            </div>
+          </div>
+          <p class="np-stopover-editor__hint">Intermediate coves, anchorages, or harbors visited during the day are researched alongside your start/end when you run stop research.</p>
+          <div id="voyage-day-stopovers-list" class="np-stopover-editor__list"></div>
+        </section>
+
         <div class="form-group">
           <label for="voyage-day-notes">Notes (Optional)</label>
           <textarea id="voyage-day-notes" name="notes" rows="2" placeholder="Notes, ETD, or crew plan..."></textarea>
@@ -591,6 +609,10 @@
             <h3 class="m-0">Voyage Tracks</h3>
             <div class="flex align-center gap-sm">
               <span id="tracks-count-badge" class="font-sm text-gray">0 tracks</span>
+              <button type="button" id="btn-detect-track-stopovers" class="btn secondary p-xs font-xs flex align-center gap-xs hidden" title="Detect intermediate stopovers from uploaded tracks and add Via chips to voyage days">
+                <span class="material-symbols-outlined icon-align font-sm" aria-hidden="true">route</span>
+                Detect Stopovers
+              </button>
               <button id="btn-debrief-all-tracks" class="btn secondary p-xs font-xs flex align-center gap-xs hidden" title="Debrief or compare voyage tracks">
                 <span class="material-symbols-outlined icon-align font-sm">analytics</span>
                 Debrief

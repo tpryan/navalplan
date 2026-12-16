@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"app/internal/model"
 )
@@ -97,6 +98,20 @@ func validateDay(d *model.VoyageDay) error {
 	default:
 		return errors.New("Invalid search radius unit")
 	}
+	for i := range d.Stopovers {
+		s := &d.Stopovers[i]
+		s.Name = strings.TrimSpace(s.Name)
+		s.PreciseLocation = strings.TrimSpace(s.PreciseLocation)
+		if s.Latitude < -90 || s.Latitude > 90 {
+			return errors.New("Invalid stopover latitude")
+		}
+		if s.Longitude < -180 || s.Longitude > 180 {
+			return errors.New("Invalid stopover longitude")
+		}
+		if s.Source == "" {
+			s.Source = "manual"
+		}
+	}
 	return nil
 }
 
@@ -176,6 +191,9 @@ func (h *Handler) UpdateDay(w http.ResponseWriter, r *http.Request) {
 	d.VoyageID = existingDay.VoyageID
 	if d.TargetDate.IsZero() {
 		d.TargetDate = existingDay.TargetDate
+	}
+	if d.Stopovers == nil {
+		d.Stopovers = existingDay.Stopovers
 	}
 
 	applyDayAutoDefaults(r.Context(), h.DB, voyage, &d)
