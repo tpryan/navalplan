@@ -549,13 +549,32 @@ func scoreSpecialistOutput(raw string, expectedBases, expectedStops []string) (f
 	return schemaScore, domainScore, failures
 }
 
-// isLNMSourcedAlert reports whether an alert is grounded in a USCG Local Notice
-// to Mariners entry rather than invented by the model. lookout.md requires every
-// valid LNM entry to be surfaced as a navigation alert with "LNM: ..." in the
-// message and "USCG Local Notice to Mariners" cited.
-func isLNMSourcedAlert(a map[string]any) bool {
+// officialPublicationMarkers are the official hydrographic sources the lookout
+// is instructed to query via the hydrographic_pilot tool. A navigation alert
+// citing any of them is grounded intel, not model-invented alarm.
+var officialPublicationMarkers = []string{
+	"local notice to mariners",
+	"lnm",
+	"coast pilot",
+	"sailing directions",
+	"uscg",
+	"noaa",
+	"nga",
+}
+
+// isOfficialSourcedAlert reports whether an alert is grounded in an official
+// hydrographic publication rather than invented by the model. lookout.md
+// requires surfacing hazards returned by hydrographic_pilot (NOAA Coast Pilot,
+// USCG Local Notice to Mariners, NGA Sailing Directions) as navigation alerts,
+// so a cited static hazard at the stop itself is real, sourced safety intel.
+func isOfficialSourcedAlert(a map[string]any) bool {
 	text := strings.ToLower(fmt.Sprint(a["message"]) + " " + fmt.Sprint(a["action"]) + " " + fmt.Sprint(a["source"]))
-	return strings.Contains(text, "local notice to mariners") || strings.Contains(text, "lnm")
+	for _, marker := range officialPublicationMarkers {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func scoreLookoutOutput(raw string, mode string) (float64, float64, []string) {
@@ -603,11 +622,14 @@ func scoreLookoutOutput(raw string, mode string) (float64, float64, []string) {
 
 	case "calm":
 		// Calm conditions with no onward leg must not produce condition-driven
-		// alarm (weather, tides, or fabricated navigation hazards). Official
-		// USCG Local Notice to Mariners discrepancies are exempt: lookout.md
-		// mandates surfacing every valid LNM entry as a navigation warning, and
-		// an unlit aid at the stop itself is real, sourced safety intel rather
-		// than invented alarm.
+		// alarm (weather, tides, or fabricated navigation hazards). Navigation
+		// warnings grounded in official publications are exempt: lookout.md
+		// mandates surfacing hazards returned by hydrographic_pilot (NOAA Coast
+		// Pilot, USCG Local Notice to Mariners, NGA Sailing Directions), and a
+		// cited shoal, obstruction, or unlit aid at the stop itself is real,
+		// sourced safety intel rather than invented alarm. Weather and tide
+		// alarm stays barred regardless of citation, since those are the
+		// condition-driven categories calm mode exists to police.
 		for _, a := range alerts {
 			sev := fmt.Sprint(a["severity"])
 			cat := fmt.Sprint(a["category"])
@@ -617,7 +639,7 @@ func scoreLookoutOutput(raw string, mode string) (float64, float64, []string) {
 			if cat != "weather" && cat != "tides" && cat != "navigation" {
 				continue
 			}
-			if sev == "warning" && cat == "navigation" && isLNMSourcedAlert(a) {
+			if sev == "warning" && cat == "navigation" && isOfficialSourcedAlert(a) {
 				continue
 			}
 			failures = append(failures, fmt.Sprintf("unexpected %s alert in calm conditions with no onward leg: %v", sev, a["message"]))
@@ -1639,7 +1661,7 @@ func executeEvalCase(ctx context.Context, a adkagent.Agent, recorder *evalToolRe
 			return evaluateCaseOutput(tc, "", nil, 0, fmt.Errorf("creating runner: %w", err))
 		}
 
-		caseCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+		caseCtx, cancel := context.WithTimeout(ctx, evalCaseTimeout())
 		start := time.Now()
 		sessionID := fmt.Sprintf("eval_%s_%s_%d_%d", tc.AgentName, tc.CaseID, start.UnixNano(), attempt)
 		events := r.Run(caseCtx, "eval_user", sessionID, genai.NewContentFromText(tc.Prompt, "user"), adkagent.RunConfig{})

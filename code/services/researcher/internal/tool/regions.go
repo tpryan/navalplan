@@ -16,17 +16,17 @@ type CandidateRegionsArgs struct {
 }
 
 type CanonicalRegion struct {
-	Name                string         `json:"name"`
-	MacroZone           string         `json:"macro_zone"`
-	Type                string         `json:"type"`
-	Tier                string         `json:"tier"`
-	IsHiddenGem         bool           `json:"is_hidden_gem"`
-	PrimeMonths         []int          `json:"prime_months"`
-	DefaultScore        int            `json:"suitability_score"`
-	AvgWindSpeedKnots   int            `json:"avg_wind_speed_knots"`
-	AvgTempC            int            `json:"avg_temp_c"`
-	BaselineNotes       string         `json:"baseline_notes"`
-	Geometry            map[string]any `json:"geometry"`
+	Name              string         `json:"name"`
+	MacroZone         string         `json:"macro_zone"`
+	Type              string         `json:"type"`
+	Tier              string         `json:"tier"`
+	IsHiddenGem       bool           `json:"is_hidden_gem"`
+	PrimeMonths       []int          `json:"prime_months"`
+	DefaultScore      int            `json:"suitability_score"`
+	AvgWindSpeedKnots int            `json:"avg_wind_speed_knots"`
+	AvgTempC          int            `json:"avg_temp_c"`
+	BaselineNotes     string         `json:"baseline_notes"`
+	Geometry          map[string]any `json:"geometry"`
 }
 
 type CandidateRegionsResponse struct {

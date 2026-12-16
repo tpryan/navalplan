@@ -54,6 +54,18 @@ func evalModelConcurrency() int {
 	return 3
 }
 
+// evalCaseTimeout bounds a single case attempt. Slow reasoning models on deep
+// tool chains need more headroom than the 4m default, so allow an override via
+// EVAL_CASE_TIMEOUT (any time.ParseDuration value, e.g. "8m").
+func evalCaseTimeout() time.Duration {
+	if v := strings.TrimSpace(os.Getenv("EVAL_CASE_TIMEOUT")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
+	}
+	return 4 * time.Minute
+}
+
 // evalAgentPriority assigns a dispatch priority (lower = dispatched first) so
 // Longest-Job-First scheduling starts slow multi-tool agents at t=0 instead of
 // letting them tail-straggle at the end of a run.

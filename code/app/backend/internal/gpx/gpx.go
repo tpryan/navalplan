@@ -26,16 +26,16 @@ type TrackAnomalyWindow struct {
 // TelemetryAnalysis summarizes deterministic geometric metrics comparing a
 // recorded track against its paired planned route.
 type TelemetryAnalysis struct {
-	PointCount         int                  `json:"point_count"`
-	TackAndGybeCount   int                  `json:"tack_and_gybe_count"`
-	MeanTackAngleDeg   float64              `json:"mean_tack_angle_deg,omitempty"`
-	MaxCrossTrackNM    float64              `json:"max_cross_track_nm"`
-	MeanCrossTrackNM   float64              `json:"mean_cross_track_nm"`
-	EstimatedVMGKts    float64              `json:"estimated_vmg_kts,omitempty"`
-	SlowestQuarterKts  float64              `json:"slowest_quarter_kts,omitempty"`
-	FastestQuarterKts  float64              `json:"fastest_quarter_kts,omitempty"`
-	Anomalies          []TrackAnomalyWindow `json:"anomalies,omitempty"`
-	FormattedSummary   string               `json:"formatted_summary"`
+	PointCount        int                  `json:"point_count"`
+	TackAndGybeCount  int                  `json:"tack_and_gybe_count"`
+	MeanTackAngleDeg  float64              `json:"mean_tack_angle_deg,omitempty"`
+	MaxCrossTrackNM   float64              `json:"max_cross_track_nm"`
+	MeanCrossTrackNM  float64              `json:"mean_cross_track_nm"`
+	EstimatedVMGKts   float64              `json:"estimated_vmg_kts,omitempty"`
+	SlowestQuarterKts float64              `json:"slowest_quarter_kts,omitempty"`
+	FastestQuarterKts float64              `json:"fastest_quarter_kts,omitempty"`
+	Anomalies         []TrackAnomalyWindow `json:"anomalies,omitempty"`
+	FormattedSummary  string               `json:"formatted_summary"`
 }
 
 type trackPoint struct {

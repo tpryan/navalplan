@@ -382,15 +382,21 @@ vet-researcher:
 
 MODELS ?= gemini-3.5-flash-lite,gemini-4-argon,claude-haiku-4-5@20251001,claude-sonnet-4-5@20250929
 
+# Per-case attempt deadline (any Go duration, e.g. 8m). Slow reasoning models on
+# deep tool chains need more than the 4m default. GO_TEST_TIMEOUT is the outer
+# `go test` budget and must stay comfortably above the per-case value.
+EVAL_CASE_TIMEOUT ?= 4m
+GO_TEST_TIMEOUT ?= 90m
+
 eval:
 	@echo "Running Go-native researcher agent evaluations..."
-	@cd code/services/researcher && RUN_EVAL=1 AGENTS="$(AGENTS)" CASES="$(CASES)" go test -mod=vendor -v -timeout 45m -run '^TestEval$$' .
+	@cd code/services/researcher && RUN_EVAL=1 AGENTS="$(AGENTS)" CASES="$(CASES)" EVAL_CASE_TIMEOUT="$(EVAL_CASE_TIMEOUT)" go test -mod=vendor -v -timeout 45m -run '^TestEval$$' .
 
 eval-all: eval
 
 eval-compare:
 	@echo "Running Go-native multi-model evaluation comparison..."
-	@cd code/services/researcher && RUN_EVAL=1 MODELS="$(MODELS)" AGENTS="$(AGENTS)" CASES="$(CASES)" go test -mod=vendor -v -timeout 90m -run '^TestEval_ModelComparison$$' .
+	@cd code/services/researcher && RUN_EVAL=1 MODELS="$(MODELS)" AGENTS="$(AGENTS)" CASES="$(CASES)" EVAL_CASE_TIMEOUT="$(EVAL_CASE_TIMEOUT)" go test -mod=vendor -v -timeout $(GO_TEST_TIMEOUT) -run '^TestEval_ModelComparison$$' .
 
 eval-harbourmaster:
 	@$(MAKE) eval AGENTS=harbourmaster

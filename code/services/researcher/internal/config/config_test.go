@@ -353,17 +353,17 @@ func TestNew_RAGCorpusConfig(t *testing.T) {
 
 func TestModelForAgentAndSetUniformModel(t *testing.T) {
 	cfg, err := New(envMap(map[string]string{
-		"NAVALPLAN_BACKEND_MAPS_API_KEY":       "maps-key",
-		"GEMINI_API_KEY":                       "gemini-key",
-		"NAVALPLAN_AGENT_MODEL":                "gemini-3.5-flash-lite",
-		"NAVALPLAN_HARBOURMASTER_MODEL":        "gemini-harbourmaster",
-		"NAVALPLAN_PILOT_MODEL":                "gemini-pilot",
-		"NAVALPLAN_DEBRIEF_MODEL":              "gemini-debrief",
-		"NAVALPLAN_COMMODORE_MODEL":            "gemini-commodore",
-		"NAVALPLAN_SPECIALIST_MODEL":           "gemini-specialist",
-		"NAVALPLAN_LOOKOUT_MODEL":              "gemini-lookout",
-		"NAVALPLAN_FACILITY_DISCOVERY_MODEL":   "gemini-facility",
-		"NAVALPLAN_HYDROGRAPHIC_PILOT_MODEL":   "gemini-hydro",
+		"NAVALPLAN_BACKEND_MAPS_API_KEY":     "maps-key",
+		"GEMINI_API_KEY":                     "gemini-key",
+		"NAVALPLAN_AGENT_MODEL":              "gemini-3.5-flash-lite",
+		"NAVALPLAN_HARBOURMASTER_MODEL":      "gemini-harbourmaster",
+		"NAVALPLAN_PILOT_MODEL":              "gemini-pilot",
+		"NAVALPLAN_DEBRIEF_MODEL":            "gemini-debrief",
+		"NAVALPLAN_COMMODORE_MODEL":          "gemini-commodore",
+		"NAVALPLAN_SPECIALIST_MODEL":         "gemini-specialist",
+		"NAVALPLAN_LOOKOUT_MODEL":            "gemini-lookout",
+		"NAVALPLAN_FACILITY_DISCOVERY_MODEL": "gemini-facility",
+		"NAVALPLAN_HYDROGRAPHIC_PILOT_MODEL": "gemini-hydro",
 	}))
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
