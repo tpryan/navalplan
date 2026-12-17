@@ -47,6 +47,9 @@ var facilityRingsNM = []float64{1, 2.5, 5, 10, 20}
 const minRingFacilities = 8
 
 func nearbyFacilities(facs []Facility, lat, lng, maxNM float64) []Facility {
+	if maxNM <= 0 {
+		maxNM = 5.0
+	}
 	coordless := []Facility{}
 	withCoords := []Facility{}
 	for _, f := range facs {
@@ -89,6 +92,9 @@ func nearbyFacilities(facs []Facility, lat, lng, maxNM float64) []Facility {
 func nearbyFacilitiesForAnchors(facs []Facility, anchors []model.ResearchAnchor, maxNM float64) []Facility {
 	if len(anchors) == 0 {
 		return facs
+	}
+	if maxNM <= 0 {
+		maxNM = 5.0
 	}
 	if len(anchors) == 1 {
 		return nearbyFacilities(facs, anchors[0].Latitude, anchors[0].Longitude, maxNM)
@@ -383,7 +389,7 @@ func (h *Handler) performDayResearchLogic(day *model.VoyageDay, sessionID string
 	}
 
 	anchors := day.ResearchAnchors()
-	stopAnchorsState := make([]map[string]any, 0, len(anchors))
+	stopAnchorsState := make([]any, 0, len(anchors))
 	for _, a := range anchors {
 		stopAnchorsState = append(stopAnchorsState, map[string]any{
 			"name":      a.Name,
@@ -447,6 +453,7 @@ func (h *Handler) performDayResearchLogic(day *model.VoyageDay, sessionID string
 	}
 
 	var stateWeather, stateTides, stateSun, statePlaces json.RawMessage
+	var capturedToolFacilities []Facility
 	var stateLocalNotices, stateHydroCitations []string
 	onEvent := func(evt agent.AgentEvent) {
 		for _, p := range evt.Content.Parts {
@@ -460,6 +467,14 @@ func (h *Handler) performDayResearchLogic(day *model.VoyageDay, sessionID string
 				}
 				if len(cites) > 0 {
 					stateHydroCitations = append(stateHydroCitations, cites...)
+				}
+			}
+			if p.FunctionResponse != nil && p.FunctionResponse.Name == "facility_discovery" {
+				if discovered := extractFacilityDiscoveryResults(p.FunctionResponse.Response); len(discovered) > 0 {
+					capturedToolFacilities = mergeFacilityLists(capturedToolFacilities, discovered)
+					if raw, err := json.Marshal(capturedToolFacilities); err == nil {
+						h.broadcastProgressSection(sessionID, "facilities", fmt.Sprintf("Verified facilities ready for %s", destName), raw)
+					}
 				}
 			}
 		}
@@ -477,7 +492,7 @@ func (h *Handler) performDayResearchLogic(day *model.VoyageDay, sessionID string
 				h.broadcastProgressSection(sessionID, "sun", fmt.Sprintf("Daylight window ready for %s", destName), stateSun)
 			}
 			if pRaw, ok := evt.Actions.StateDelta["verified_places"]; ok && len(pRaw) > 0 {
-				statePlaces = normalizeStatePlaces(pRaw)
+				statePlaces = mergeStatePlacesRaw(statePlaces, normalizeStatePlaces(pRaw))
 				h.broadcastProgressSection(sessionID, "facilities", fmt.Sprintf("Verified facilities ready for %s", destName), statePlaces)
 			}
 		}
@@ -507,7 +522,7 @@ func (h *Handler) performDayResearchLogic(day *model.VoyageDay, sessionID string
 	}()
 	responseText, err := h.Agent.RunStreamingWithEvents(ctx, appName, userID, agentSessionID, prompt, onEvent)
 	close(progressStop)
-	hasStateFallback := len(stateWeather) > 0 || len(stateTides) > 0 || len(stateSun) > 0 || len(statePlaces) > 0 || len(reusableFacilities) > 0
+	hasStateFallback := len(stateWeather) > 0 || len(stateTides) > 0 || len(stateSun) > 0 || len(statePlaces) > 0 || len(capturedToolFacilities) > 0 || len(reusableFacilities) > 0
 	if err != nil {
 		slog.ErrorContext(ctx, "Agent run failed", "error", err)
 		if strings.Contains(err.Error(), "503") || strings.Contains(err.Error(), "high demand") {
@@ -559,10 +574,6 @@ func (h *Handler) performDayResearchLogic(day *model.VoyageDay, sessionID string
 	if isEmptyOrNullJSON(output.SunPhase) && len(stateSun) > 0 {
 		output.SunPhase = stateSun
 	}
-	if isEmptyOrNullJSON(output.Facilities) && len(statePlaces) > 0 {
-		output.Facilities = statePlaces
-	}
-
 	if reusableFacilities != nil {
 		output.Facilities = reusableFacilities
 	}
@@ -571,8 +582,38 @@ func (h *Handler) performDayResearchLogic(day *model.VoyageDay, sessionID string
 		output.Facilities = json.RawMessage(`[]`)
 	}
 
-	var facilities []Facility
-	if err := json.Unmarshal(output.Facilities, &facilities); err == nil && !isPassage {
+	if !isPassage {
+		maxNM := radiusToNM(day.SearchRadius, day.SearchRadiusUnit)
+		if maxNM <= 0 {
+			maxNM = 5.0
+		}
+		var llmFacilities []Facility
+		if len(output.Facilities) > 0 {
+			llmFacilities = parseRawFacilitiesJSON(output.Facilities)
+		}
+		var facilities []Facility
+		if reusableFacilities != nil {
+			facilities = llmFacilities
+		} else {
+			var stateFacilities []Facility
+			if len(statePlaces) > 0 {
+				stateFacilities = parseRawFacilitiesJSON(statePlaces)
+			}
+			facilities = mergeFacilityLists(llmFacilities, capturedToolFacilities, stateFacilities)
+			if missing := anchorsMissingFacilities(facilities, anchors, maxNM); len(missing) > 0 {
+				recovered := h.recoverMissingAnchorFacilities(ctx, day, missing, sessionID)
+				if len(recovered) > 0 {
+					facilities = mergeFacilityLists(facilities, recovered)
+				}
+				if stillMissing := anchorsMissingFacilities(facilities, anchors, maxNM); len(stillMissing) > 0 {
+					fallback := h.fallbackFacilitiesForAnchors(ctx, day, stillMissing, anchors, maxNM)
+					if len(fallback) > 0 {
+						facilities = mergeFacilityLists(facilities, fallback)
+					}
+				}
+			}
+		}
+
 		var wg sync.WaitGroup
 		for i := range facilities {
 			if facilities[i].Latitude != 0 && facilities[i].Longitude != 0 {
@@ -603,7 +644,10 @@ func (h *Handler) performDayResearchLogic(day *model.VoyageDay, sessionID string
 		}
 		wg.Wait()
 
-		facilities = nearbyFacilitiesForAnchors(facilities, anchors, radiusToNM(day.SearchRadius, day.SearchRadiusUnit))
+		facilities = nearbyFacilitiesForAnchors(facilities, anchors, maxNM)
+		if facilities == nil {
+			facilities = []Facility{}
+		}
 
 		sort.Slice(facilities, func(i, j int) bool {
 			if facilities[i].StopName != facilities[j].StopName {
@@ -987,13 +1031,21 @@ func buildDayTransitAndTrackPrompt(day *model.VoyageDay, distNM, course float64,
 		if b.Len() > 0 {
 			b.WriteString("\n\n")
 		}
+		anchors := day.ResearchAnchors()
 		b.WriteString("Intermediate Stopovers planned during this day (MUST be researched in addition to the primary destination):\n")
 		for i, s := range day.Stopovers {
 			fmt.Fprintf(&b, "  %d. %s (Lat: %.4f, Lng: %.4f)\n", i+1, s.Name, s.Latitude, s.Longitude)
 		}
-		b.WriteString("For EACH intermediate stopover above:\n")
-		b.WriteString("- Call facility_discovery with mode \"stop\" centered at that stopover's exact coordinates (passing trip_type \"day_trip\" if this is a day trip) to discover moorings, anchorages, slips, docks, restaurants, cafes, and shore amenities there. Include ALL returned facilities in the output `facilities` array and set `stop_name` on each facility to the stopover's name (and to the primary harbor name for primary-harbor facilities).\n")
-		b.WriteString("- Call hydrographic_pilot (and batch_google_search if needed) for each stopover's entrance approach, holding, mooring rules, depths, tidal currents, and hazards, and cover each stopover explicitly in `pilot_notes` (overview, approach_and_channels, anchorages_and_moorings, and regulations_and_hazards).")
+		b.WriteString("Required Facility Discovery Anchors — you MUST call `facility_discovery` SEPARATELY in parallel (ONCE for EACH location below, passing `mode: \"stop\"`, its exact coordinates, and `trip_type: \"day_trip\"` if this is a day trip; NEVER combine multiple locations into one call and NEVER omit the primary harbor's marinas, restaurants, cafes, stores, or shore amenities):\n")
+		for i, a := range anchors {
+			roleLabel := "Intermediate Stopover"
+			if a.Role == "destination" {
+				roleLabel = "Primary Harbor"
+			}
+			fmt.Fprintf(&b, "  %d. %s: %s (Lat: %.4f, Lng: %.4f) — tag all returned facilities with stop_name %q\n", i+1, roleLabel, a.Name, a.Latitude, a.Longitude, a.Name)
+		}
+		b.WriteString("- Merge ALL facilities returned for BOTH the primary harbor AND every intermediate stopover into the output `facilities` array.\n")
+		b.WriteString("- Call hydrographic_pilot (and batch_google_search if needed) for the primary harbor AND each stopover's entrance approach, holding, mooring rules, depths, tidal currents, and hazards, and cover each stopover explicitly in `pilot_notes` (overview, approach_and_channels, anchorages_and_moorings, and regulations_and_hazards).")
 	}
 	if plannedRouteInfo != "" {
 		if b.Len() > 0 {
@@ -1126,4 +1178,451 @@ func mergePilotNotesLocalNotices(pilotNotes json.RawMessage, notices []string, c
 		return pilotNotes
 	}
 	return json.RawMessage(out)
+}
+
+type rawFacilityItem struct {
+	Name            string          `json:"name"`
+	Type            string          `json:"type"`
+	StopName        string          `json:"stop_name"`
+	Website         string          `json:"website"`
+	WebsiteURI      string          `json:"website_uri"`
+	Address         string          `json:"address"`
+	Vicinity        string          `json:"vicinity"`
+	Latitude        float64         `json:"latitude"`
+	Longitude       float64         `json:"longitude"`
+	Rating          float64         `json:"rating"`
+	UserRatingCount int             `json:"user_rating_count"`
+	BusinessStatus  string          `json:"business_status"`
+	Details         json.RawMessage `json:"details"`
+	Description     string          `json:"description"`
+	Protection      string          `json:"protection"`
+	Holding         string          `json:"holding"`
+	VHF             string          `json:"vhf"`
+	IsWild          bool            `json:"is_wild"`
+	References      []string        `json:"references"`
+}
+
+func convertRawFacilityItems(items []rawFacilityItem) []Facility {
+	out := make([]Facility, 0, len(items))
+	for _, item := range items {
+		name := strings.TrimSpace(item.Name)
+		if name == "" {
+			continue
+		}
+		website := strings.TrimSpace(item.Website)
+		if website == "" {
+			website = strings.TrimSpace(item.WebsiteURI)
+		}
+		address := strings.TrimSpace(item.Address)
+		if address == "" {
+			address = strings.TrimSpace(item.Vicinity)
+		}
+		facType := strings.TrimSpace(item.Type)
+		if facType == "" && item.IsWild {
+			facType = "Anchorage"
+		}
+		refs := item.References
+		if len(refs) == 0 && website != "" {
+			refs = []string{website}
+		}
+		details := item.Details
+		if isEmptyOrNullJSON(details) {
+			dm := make(map[string]any)
+			if s := strings.TrimSpace(item.Description); s != "" {
+				dm["description"] = s
+			}
+			if s := strings.TrimSpace(item.Protection); s != "" {
+				dm["protection"] = s
+			}
+			if s := strings.TrimSpace(item.Holding); s != "" {
+				dm["holding"] = s
+			}
+			if s := strings.TrimSpace(item.VHF); s != "" {
+				dm["vhf"] = s
+			}
+			if item.IsWild {
+				dm["is_wild"] = true
+			}
+			if len(dm) > 0 {
+				if b, err := json.Marshal(dm); err == nil {
+					details = json.RawMessage(b)
+				}
+			}
+		}
+		out = append(out, Facility{
+			Name:            name,
+			Type:            facType,
+			StopName:        strings.TrimSpace(item.StopName),
+			Website:         website,
+			Address:         address,
+			Latitude:        item.Latitude,
+			Longitude:       item.Longitude,
+			Rating:          item.Rating,
+			UserRatingCount: item.UserRatingCount,
+			BusinessStatus:  strings.TrimSpace(item.BusinessStatus),
+			Details:         details,
+			References:      refs,
+		})
+	}
+	return out
+}
+
+func parseRawFacilitiesJSON(raw []byte) []Facility {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" || trimmed == "{}" || trimmed == "[]" {
+		return nil
+	}
+	cleaned := repairMathInJSON(cleanJSON(trimmed))
+	var list []rawFacilityItem
+	if err := json.Unmarshal([]byte(cleaned), &list); err == nil && len(list) > 0 {
+		return convertRawFacilityItems(list)
+	}
+	var wrapped struct {
+		Facilities []rawFacilityItem `json:"facilities"`
+	}
+	if err := json.Unmarshal([]byte(cleaned), &wrapped); err == nil && len(wrapped.Facilities) > 0 {
+		return convertRawFacilityItems(wrapped.Facilities)
+	}
+	if lastObj := extractLastJSONObject(trimmed); lastObj != "" {
+		if err := json.Unmarshal([]byte(repairMathInJSON(lastObj)), &wrapped); err == nil && len(wrapped.Facilities) > 0 {
+			return convertRawFacilityItems(wrapped.Facilities)
+		}
+	}
+	return nil
+}
+
+// extractFacilityDiscoveryResults parses the tool response payload from
+// facility_discovery (whether returned as a raw JSON string under "result" or
+// as a decoded map) so facilities discovered for any anchor are never lost if
+// harbourmaster truncates or omits them from its final JSON.
+func extractFacilityDiscoveryResults(resp map[string]any) []Facility {
+	if len(resp) == 0 {
+		return nil
+	}
+	if rawStr, ok := resp["result"].(string); ok && strings.TrimSpace(rawStr) != "" {
+		if facs := parseRawFacilitiesJSON([]byte(rawStr)); len(facs) > 0 {
+			return facs
+		}
+	}
+	if rawBytes, err := json.Marshal(resp); err == nil {
+		return parseRawFacilitiesJSON(rawBytes)
+	}
+	return nil
+}
+
+func facilityDedupKey(f Facility) string {
+	return fmt.Sprintf("%s|%.4f|%.4f", strings.ToLower(strings.TrimSpace(f.Name)), f.Latitude, f.Longitude)
+}
+
+// mergeFacilityLists merges multiple facility slices in priority order,
+// preserving the first occurrence of each facility while backfilling any empty
+// fields from subsequent duplicates.
+func mergeFacilityLists(groups ...[]Facility) []Facility {
+	indexByKey := make(map[string]int)
+	var merged []Facility
+	for _, group := range groups {
+		for _, f := range group {
+			if strings.TrimSpace(f.Name) == "" {
+				continue
+			}
+			key := facilityDedupKey(f)
+			if idx, exists := indexByKey[key]; exists {
+				dst := &merged[idx]
+				if dst.Type == "" {
+					dst.Type = f.Type
+				}
+				if dst.StopName == "" {
+					dst.StopName = f.StopName
+				}
+				if dst.Website == "" {
+					dst.Website = f.Website
+				}
+				if dst.Address == "" {
+					dst.Address = f.Address
+				}
+				if dst.Rating == 0 {
+					dst.Rating = f.Rating
+				}
+				if dst.UserRatingCount == 0 {
+					dst.UserRatingCount = f.UserRatingCount
+				}
+				if dst.BusinessStatus == "" {
+					dst.BusinessStatus = f.BusinessStatus
+				}
+				if isEmptyOrNullJSON(dst.Details) && !isEmptyOrNullJSON(f.Details) {
+					dst.Details = f.Details
+				}
+				if len(dst.References) == 0 && len(f.References) > 0 {
+					dst.References = f.References
+				}
+				continue
+			}
+			indexByKey[key] = len(merged)
+			merged = append(merged, f)
+		}
+	}
+	return merged
+}
+
+// mergeStatePlacesRaw cumulatively merges normalized verified_places JSON arrays
+// across multiple StateDelta events so later anchor searches never overwrite
+// earlier anchor discoveries.
+func mergeStatePlacesRaw(existing, incoming json.RawMessage) json.RawMessage {
+	if len(existing) == 0 {
+		return incoming
+	}
+	if len(incoming) == 0 {
+		return existing
+	}
+	var prevItems, nextItems []map[string]any
+	if err := json.Unmarshal(existing, &prevItems); err != nil {
+		return incoming
+	}
+	if err := json.Unmarshal(incoming, &nextItems); err != nil {
+		return existing
+	}
+	itemKey := func(m map[string]any) string {
+		name, _ := m["name"].(string)
+		lat, _ := m["latitude"].(float64)
+		lng, _ := m["longitude"].(float64)
+		return fmt.Sprintf("%s|%.4f|%.4f", strings.ToLower(strings.TrimSpace(name)), lat, lng)
+	}
+	seen := make(map[string]bool, len(prevItems)+len(nextItems))
+	merged := make([]map[string]any, 0, len(prevItems)+len(nextItems))
+	for _, item := range prevItems {
+		k := itemKey(item)
+		if !seen[k] {
+			seen[k] = true
+			merged = append(merged, item)
+		}
+	}
+	for _, item := range nextItems {
+		k := itemKey(item)
+		if !seen[k] {
+			seen[k] = true
+			merged = append(merged, item)
+		}
+	}
+	b, err := json.Marshal(merged)
+	if err != nil {
+		return incoming
+	}
+	return json.RawMessage(b)
+}
+
+// anchorsMissingFacilities returns every research anchor that currently has zero
+// nearby facilities assigned to it.
+func anchorsMissingFacilities(facs []Facility, anchors []model.ResearchAnchor, maxNM float64) []model.ResearchAnchor {
+	if len(anchors) == 0 {
+		return nil
+	}
+	if maxNM <= 0 {
+		maxNM = 5.0
+	}
+	if len(anchors) == 1 {
+		if len(facs) == 0 {
+			return anchors
+		}
+		for _, f := range facs {
+			if f.Latitude == 0 && f.Longitude == 0 {
+				return nil
+			}
+			if haversine(anchors[0].Latitude, anchors[0].Longitude, f.Latitude, f.Longitude, "nm") <= maxNM {
+				return nil
+			}
+		}
+		return anchors
+	}
+	counts := make([]int, len(anchors))
+	for _, f := range facs {
+		if f.Latitude == 0 && f.Longitude == 0 {
+			if f.StopName != "" {
+				for i, a := range anchors {
+					if strings.EqualFold(a.Name, f.StopName) {
+						counts[i]++
+						break
+					}
+				}
+			}
+			continue
+		}
+		bestIdx := -1
+		bestDist := maxNM + 1.0
+		for i, a := range anchors {
+			d := haversine(a.Latitude, a.Longitude, f.Latitude, f.Longitude, "nm")
+			if d <= maxNM && d < bestDist {
+				bestDist = d
+				bestIdx = i
+			}
+		}
+		if bestIdx >= 0 {
+			counts[bestIdx]++
+		}
+	}
+	var missing []model.ResearchAnchor
+	for i, a := range anchors {
+		if counts[i] == 0 {
+			missing = append(missing, a)
+		}
+	}
+	return missing
+}
+
+// recoverMissingAnchorFacilities runs focused standalone facility_discovery
+// calls in parallel for any anchor that harbourmaster missed.
+func (h *Handler) recoverMissingAnchorFacilities(ctx context.Context, day *model.VoyageDay, missing []model.ResearchAnchor, sessionID string) []Facility {
+	if h.Agent == nil || len(missing) == 0 {
+		return nil
+	}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	var allRecovered []Facility
+	for i, anchor := range missing {
+		wg.Add(1)
+		go func(idx int, a model.ResearchAnchor) {
+			defer wg.Done()
+			found := h.discoverFacilitiesForAnchor(ctx, day, a, idx, sessionID)
+			if len(found) == 0 {
+				return
+			}
+			mu.Lock()
+			allRecovered = append(allRecovered, found...)
+			mu.Unlock()
+		}(i, anchor)
+	}
+	wg.Wait()
+	return mergeFacilityLists(allRecovered)
+}
+
+func (h *Handler) discoverFacilitiesForAnchor(ctx context.Context, day *model.VoyageDay, anchor model.ResearchAnchor, idx int, sessionID string) []Facility {
+	if h.Agent == nil {
+		return nil
+	}
+	anchorCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+
+	const appName = "facility_discovery"
+	const userID = "system"
+	anchorSessionID := fmt.Sprintf("day_%d_anchor_%d_%d", day.ID, idx, time.Now().UnixNano())
+	anchorState := map[string]any{
+		"stop_latitude":     anchor.Latitude,
+		"stop_longitude":    anchor.Longitude,
+		"day_end_latitude":  anchor.Latitude,
+		"day_end_longitude": anchor.Longitude,
+		"stop_anchors": []any{
+			map[string]any{
+				"name":      anchor.Name,
+				"latitude":  anchor.Latitude,
+				"longitude": anchor.Longitude,
+				"role":      anchor.Role,
+			},
+		},
+	}
+	if err := h.Agent.CreateSession(anchorCtx, appName, userID, anchorSessionID, anchorState); err != nil {
+		slog.WarnContext(ctx, "Standalone facility_discovery session creation failed for missing anchor",
+			"day_id", day.ID, "anchor", anchor.Name, "error", err)
+		return nil
+	}
+	h.broadcastProgress(sessionID, "tool", fmt.Sprintf("Discovering amenities & facilities for %s", anchor.Name))
+
+	radius := day.SearchRadius
+	if radius <= 0 {
+		radius = 5
+	}
+	unit := day.SearchRadiusUnit
+	if unit == "" {
+		unit = "nm"
+	}
+	tripType := "overnight"
+	if day.DayType == model.DayTypeDayTrip || day.IsStationary() {
+		tripType = "day_trip"
+	}
+	prompt := fmt.Sprintf(
+		"Discover marine facilities, anchorages, moorings, and shore amenities for %s (Lat: %.6f, Lng: %.6f). mode: \"stop\". Search Radius: %d %s. Trip type: %s.",
+		anchor.Name, anchor.Latitude, anchor.Longitude, radius, unit, tripType,
+	)
+
+	var anchorStatePlaces json.RawMessage
+	respText, err := h.Agent.RunStreamingWithEvents(anchorCtx, appName, userID, anchorSessionID, prompt, func(evt agent.AgentEvent) {
+		if pRaw, ok := evt.Actions.StateDelta["verified_places"]; ok && len(pRaw) > 0 {
+			anchorStatePlaces = mergeStatePlacesRaw(anchorStatePlaces, normalizeStatePlaces(pRaw))
+		}
+	})
+	if err != nil {
+		slog.WarnContext(ctx, "Standalone facility_discovery run failed for missing anchor",
+			"day_id", day.ID, "anchor", anchor.Name, "error", err)
+	}
+	parsedResp := parseRawFacilitiesJSON([]byte(respText))
+	parsedState := parseRawFacilitiesJSON(anchorStatePlaces)
+	merged := mergeFacilityLists(parsedResp, parsedState)
+	for i := range merged {
+		if merged[i].StopName == "" {
+			merged[i].StopName = anchor.Name
+		}
+	}
+	if len(merged) > 0 {
+		slog.InfoContext(ctx, "Recovered missing anchor facilities via standalone facility_discovery",
+			"day_id", day.ID, "anchor", anchor.Name, "count", len(merged))
+	}
+	return merged
+}
+
+// fallbackFacilitiesForAnchors preserves previously saved facilities from the
+// day's prior briefing (before CreateBriefing overwrites it) or nearby
+// briefings when an anchor still has zero facilities after agent recovery.
+func (h *Handler) fallbackFacilitiesForAnchors(ctx context.Context, day *model.VoyageDay, missing, allAnchors []model.ResearchAnchor, maxNM float64) []Facility {
+	if h.DB == nil || len(missing) == 0 || len(allAnchors) == 0 {
+		return nil
+	}
+	missingIdx := make(map[int]bool, len(missing))
+	for i, a := range allAnchors {
+		for _, m := range missing {
+			if a.Name == m.Name && a.Latitude == m.Latitude && a.Longitude == m.Longitude {
+				missingIdx[i] = true
+				break
+			}
+		}
+	}
+	if len(missingIdx) == 0 {
+		return nil
+	}
+
+	var candidates []Facility
+	if prior, err := h.DB.GetBriefing(ctx, day.ID); err == nil && prior != nil && len(prior.Facilities) > 0 {
+		candidates = append(candidates, parseRawFacilitiesJSON(prior.Facilities)...)
+	}
+	for _, m := range missing {
+		if nearby, err := h.DB.GetNearbyBriefing(ctx, m.Latitude, m.Longitude); err == nil && nearby != nil && len(nearby.Facilities) > 0 {
+			candidates = append(candidates, parseRawFacilitiesJSON(nearby.Facilities)...)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	var salvaged []Facility
+	for _, f := range candidates {
+		if f.Latitude == 0 && f.Longitude == 0 {
+			continue
+		}
+		bestIdx := -1
+		bestDist := maxNM + 1.0
+		for i, a := range allAnchors {
+			d := haversine(a.Latitude, a.Longitude, f.Latitude, f.Longitude, "nm")
+			if d <= maxNM && d < bestDist {
+				bestDist = d
+				bestIdx = i
+			}
+		}
+		if bestIdx >= 0 && missingIdx[bestIdx] {
+			f.StopName = allAnchors[bestIdx].Name
+			salvaged = append(salvaged, f)
+		}
+	}
+	merged := mergeFacilityLists(salvaged)
+	if len(merged) > 0 {
+		slog.InfoContext(ctx, "Preserved prior verified facilities for missing anchor(s)",
+			"day_id", day.ID, "count", len(merged))
+	}
+	return merged
 }

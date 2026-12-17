@@ -415,3 +415,292 @@ func TestDetectDayStopoversHandler(t *testing.T) {
 		t.Errorf("unexpected stopovers: %+v", updated.Stopovers)
 	}
 }
+
+func TestPerformDayResearch_PreservesPrimaryAnchorFacilitiesWhenDropped(t *testing.T) {
+	makeDay := func() *model.VoyageDay {
+		return &model.VoyageDay{
+			ID:                601,
+			VoyageID:          10,
+			DayType:           model.DayTypeDayTrip,
+			StartLocationName: "Richmond",
+			StartLatitude:     37.9070,
+			StartLongitude:    -122.3820,
+			EndLocationName:   "Richmond",
+			EndLatitude:       37.9070,
+			EndLongitude:      -122.3820,
+			SearchRadius:      5,
+			SearchRadiusUnit:  "nm",
+			TargetDate:        time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC),
+			Stopovers: model.StopoverList{
+				{Name: "Ayala Cove", Latitude: 37.8705, Longitude: -122.4345, Source: "track"},
+			},
+		}
+	}
+
+	tests := []struct {
+		name               string
+		priorBriefing      *model.Briefing
+		harbourEvents      string
+		standaloneStatus   int
+		standaloneResp     string
+		wantStandaloneCall bool
+		wantRichmondNames  []string
+		wantAyalaNames     []string
+	}{
+		{
+			name: "captures facility_discovery FunctionResponse when harbourmaster omits primary stop from final JSON",
+			harbourEvents: `[
+				{
+					"content": {
+						"role": "user",
+						"parts": [{
+							"functionResponse": {
+								"name": "facility_discovery",
+								"response": {
+									"result": "{\"facilities\":[{\"name\":\"Brickyard Cove Marina\",\"type\":\"Marina\",\"latitude\":37.9071,\"longitude\":-122.3821,\"website\":\"https://brickyardcove.example\",\"description\":\"Sheltered marina\"},{\"name\":\"Point Richmond Cafe\",\"type\":\"Cafe\",\"latitude\":37.9260,\"longitude\":-122.3845}]}"
+								}
+							}
+						}]
+					}
+				},
+				{
+					"content": {
+						"role": "user",
+						"parts": [{
+							"functionResponse": {
+								"name": "facility_discovery",
+								"response": {
+									"result": "{\"facilities\":[{\"name\":\"Ayala Cove Mooring Field\",\"type\":\"Mooring\",\"latitude\":37.8706,\"longitude\":-122.4344}]}"
+								}
+							}
+						}]
+					}
+				},
+				{
+					"content": {
+						"role": "model",
+						"parts": [{
+							"text": "{\"weather_summary\":{\"summary\":\"Clear\"},\"sun_phase\":{\"sunrise\":\"07:20 AM\",\"sunset\":\"04:55 PM\"},\"tides\":{\"station_name\":\"Richmond\",\"events\":[]},\"facilities\":[{\"name\":\"Ayala Cove Mooring Field\",\"type\":\"Mooring\",\"stop_name\":\"Ayala Cove\",\"latitude\":37.8706,\"longitude\":-122.4344}],\"pilot_notes\":{\"overview\":\"Richmond to Ayala Cove\"}}"
+						}]
+					}
+				}
+			]`,
+			standaloneStatus:   http.StatusOK,
+			wantStandaloneCall: false,
+			wantRichmondNames:  []string{"Brickyard Cove Marina", "Point Richmond Cafe"},
+			wantAyalaNames:     []string{"Ayala Cove Mooring Field"},
+		},
+		{
+			name: "cumulatively merges sequential verified_places StateDelta events without overwriting earlier anchor",
+			harbourEvents: `[
+				{
+					"content": {"role": "model", "parts": [{"functionCall": {"name": "facility_discovery"}}]},
+					"actions": {
+						"stateDelta": {
+							"verified_places": [{"name":"Brickyard Cove Marina","type":"Marina","latitude":37.9071,"longitude":-122.3821,"website_uri":"https://brickyardcove.example"}]
+						}
+					}
+				},
+				{
+					"content": {"role": "model", "parts": [{"functionCall": {"name": "facility_discovery"}}]},
+					"actions": {
+						"stateDelta": {
+							"verified_places": [{"name":"Ayala Cove Mooring Field","type":"Mooring","latitude":37.8706,"longitude":-122.4344}]
+						}
+					}
+				},
+				{
+					"content": {
+						"role": "model",
+						"parts": [{
+							"text": "{\"weather_summary\":{\"summary\":\"Clear\"},\"sun_phase\":{\"sunrise\":\"07:20 AM\",\"sunset\":\"04:55 PM\"},\"tides\":{\"station_name\":\"Richmond\",\"events\":[]},\"facilities\":[{\"name\":\"Ayala Cove Mooring Field\",\"type\":\"Mooring\",\"stop_name\":\"Ayala Cove\",\"latitude\":37.8706,\"longitude\":-122.4344}],\"pilot_notes\":{\"overview\":\"Richmond to Ayala Cove\"}}"
+						}]
+					}
+				}
+			]`,
+			standaloneStatus:   http.StatusOK,
+			wantStandaloneCall: false,
+			wantRichmondNames:  []string{"Brickyard Cove Marina"},
+			wantAyalaNames:     []string{"Ayala Cove Mooring Field"},
+		},
+		{
+			name: "recovers missing primary stop via standalone facility_discovery when harbourmaster only researches stopover",
+			harbourEvents: `[
+				{
+					"content": {
+						"role": "model",
+						"parts": [{
+							"text": "{\"weather_summary\":{\"summary\":\"Clear\"},\"sun_phase\":{\"sunrise\":\"07:20 AM\",\"sunset\":\"04:55 PM\"},\"tides\":{\"station_name\":\"Richmond\",\"events\":[]},\"facilities\":[{\"name\":\"Ayala Cove Mooring Field\",\"type\":\"Mooring\",\"stop_name\":\"Ayala Cove\",\"latitude\":37.8706,\"longitude\":-122.4344}],\"pilot_notes\":{\"overview\":\"Ayala Cove day sail\"}}"
+						}]
+					}
+				}
+			]`,
+			standaloneStatus:   http.StatusOK,
+			standaloneResp:     `{"facilities":[{"name":"Brickyard Cove Marina","type":"Marina","latitude":37.9071,"longitude":-122.3821},{"name":"East Brother Beer Co","type":"Bar","latitude":37.9165,"longitude":-122.3802}]}`,
+			wantStandaloneCall: true,
+			wantRichmondNames:  []string{"Brickyard Cove Marina", "East Brother Beer Co"},
+			wantAyalaNames:     []string{"Ayala Cove Mooring Field"},
+		},
+		{
+			name: "preserves prior briefing Richmond amenities when harbourmaster skips Richmond and standalone facility_discovery is unavailable",
+			priorBriefing: &model.Briefing{
+				ID:    99,
+				DayID: 601,
+				Facilities: model.RawJSON([]byte(`[
+					{"name":"Brickyard Cove Marina","type":"Marina","latitude":37.9071,"longitude":-122.3821},
+					{"name":"Point Richmond Market","type":"Store","latitude":37.9258,"longitude":-122.3850}
+				]`)),
+			},
+			harbourEvents: `[
+				{
+					"content": {
+						"role": "model",
+						"parts": [{
+							"text": "{\"weather_summary\":{\"summary\":\"Clear\"},\"sun_phase\":{\"sunrise\":\"07:20 AM\",\"sunset\":\"04:55 PM\"},\"tides\":{\"station_name\":\"Richmond\",\"events\":[]},\"facilities\":[{\"name\":\"Ayala Cove Mooring Field\",\"type\":\"Mooring\",\"stop_name\":\"Ayala Cove\",\"latitude\":37.8706,\"longitude\":-122.4344}],\"pilot_notes\":{\"overview\":\"Ayala Cove day sail\"}}"
+						}]
+					}
+				}
+			]`,
+			standaloneStatus:   http.StatusNotFound,
+			wantStandaloneCall: true,
+			wantRichmondNames:  []string{"Brickyard Cove Marina", "Point Richmond Market"},
+			wantAyalaNames:     []string{"Ayala Cove Mooring Field"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			day := makeDay()
+			standaloneCalled := false
+			var standaloneSessionState map[string]any
+			var capturedPrompt string
+
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if strings.Contains(r.URL.Path, "sessions") {
+					if strings.Contains(r.URL.Path, "facility_discovery") {
+						standaloneCalled = true
+						if r.Body != nil {
+							var body map[string]any
+							_ = json.NewDecoder(r.Body).Decode(&body)
+							if st, ok := body["state"].(map[string]any); ok {
+								standaloneSessionState = st
+							}
+						}
+						if tc.standaloneStatus != http.StatusOK {
+							w.WriteHeader(tc.standaloneStatus)
+							w.Write([]byte(`{"error":"agent not found"}`))
+							return
+						}
+					}
+					w.Write([]byte(`{"name":"session"}`))
+					return
+				}
+				if r.URL.Path == "/api/run" {
+					var req struct {
+						AppName    string `json:"appName"`
+						NewMessage struct {
+							Parts []struct {
+								Text string `json:"text"`
+							} `json:"parts"`
+						} `json:"newMessage"`
+					}
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					switch req.AppName {
+					case "harbourmaster":
+						if len(req.NewMessage.Parts) > 0 {
+							capturedPrompt = req.NewMessage.Parts[0].Text
+						}
+						w.Write([]byte(tc.harbourEvents))
+					case "facility_discovery":
+						standaloneCalled = true
+						if tc.standaloneStatus != http.StatusOK {
+							w.WriteHeader(tc.standaloneStatus)
+							return
+						}
+						event := fmt.Sprintf(`[{"content":{"parts":[{"text":%q}],"role":"model"}}]`, tc.standaloneResp)
+						w.Write([]byte(event))
+					default:
+						w.Write([]byte(`[{"content":{"parts":[{"text":"[]"}],"role":"model"}}]`))
+					}
+				}
+			})
+
+			store := &stopoverTrackingStore{
+				mockResearchAndLookoutStore: mockResearchAndLookoutStore{
+					days:        []model.VoyageDay{*day},
+					firstBrief:  tc.priorBriefing,
+					savedAlerts: make(map[int64]model.RawJSON),
+				},
+			}
+			client := &http.Client{
+				Timeout: 5 * time.Second,
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					rec := httptest.NewRecorder()
+					handler.ServeHTTP(rec, r)
+					return rec.Result(), nil
+				}),
+			}
+			h := &Handler{
+				DB:          store,
+				AgentURL:    "http://agent.local",
+				AgentClient: client,
+				Agent:       &agent.AgentRunner{Client: client, Resolver: &agent.StaticResolver{BaseURL: "http://agent.local"}},
+				ResearchSem: make(chan struct{}, 10),
+			}
+
+			h.performDayResearchLogic(day, "")
+
+			if !strings.Contains(capturedPrompt, "Required Facility Discovery Anchors") || !strings.Contains(capturedPrompt, "Primary Harbor: Richmond") {
+				t.Errorf("expected balanced multi-anchor prompt naming Primary Harbor: Richmond, got: %s", capturedPrompt)
+			}
+			if standaloneCalled != tc.wantStandaloneCall {
+				t.Errorf("standalone facility_discovery called = %v, want %v", standaloneCalled, tc.wantStandaloneCall)
+			}
+			if tc.wantStandaloneCall && tc.standaloneStatus == http.StatusOK {
+				if lat, _ := standaloneSessionState["stop_latitude"].(float64); lat != 37.9070 {
+					t.Errorf("standalone facility_discovery stop_latitude = %v, want 37.9070", standaloneSessionState["stop_latitude"])
+				}
+			}
+			if len(store.briefings) != 1 {
+				t.Fatalf("expected 1 saved briefing, got %d", len(store.briefings))
+			}
+			var savedFacs []Facility
+			if err := json.Unmarshal(store.briefings[0].Facilities, &savedFacs); err != nil {
+				t.Fatalf("unmarshal saved facilities: %v", err)
+			}
+			byStop := make(map[string]map[string]bool)
+			for _, f := range savedFacs {
+				if byStop[f.StopName] == nil {
+					byStop[f.StopName] = make(map[string]bool)
+				}
+				byStop[f.StopName][f.Name] = true
+			}
+			for _, want := range tc.wantRichmondNames {
+				if !byStop["Richmond"][want] {
+					t.Errorf("missing Richmond facility %q; saved facilities = %+v", want, savedFacs)
+				}
+			}
+			for _, want := range tc.wantAyalaNames {
+				if !byStop["Ayala Cove"][want] {
+					t.Errorf("missing Ayala Cove facility %q; saved facilities = %+v", want, savedFacs)
+				}
+			}
+		})
+	}
+}
+
+func TestNearbyFacilitiesForAnchors_ZeroRadiusDefaultsSafely(t *testing.T) {
+	anchors := []model.ResearchAnchor{
+		{Name: "Richmond", Latitude: 37.9070, Longitude: -122.3820, Role: "destination"},
+		{Name: "Ayala Cove", Latitude: 37.8705, Longitude: -122.4345, Role: "stopover"},
+	}
+	facs := []Facility{
+		{Name: "Brickyard Cove Marina", Type: "Marina", Latitude: 37.9071, Longitude: -122.3821},
+		{Name: "Ayala Cove Mooring Field", Type: "Mooring", Latitude: 37.8706, Longitude: -122.4344},
+	}
+	kept := nearbyFacilitiesForAnchors(facs, anchors, 0)
+	if len(kept) != 2 {
+		t.Fatalf("got %d facilities with zero radius, want 2: %+v", len(kept), kept)
+	}
+}

@@ -37,14 +37,18 @@ type Deps struct {
 }
 
 func Build(ctx context.Context, deps Deps) (http.Handler, error) {
-	loader, err := adkagent.NewMultiLoader(
+	loaderAgents := []adkagent.Agent{
 		deps.Agents[agent.Harbourmaster],
 		deps.Agents[agent.Pilot],
 		deps.Agents[agent.Debrief],
 		deps.Agents[agent.Commodore],
 		deps.Agents[agent.Specialist],
 		deps.Agents[agent.Lookout],
-	)
+	}
+	if fd, ok := deps.Agents[agent.FacilityDiscovery]; ok && fd != nil {
+		loaderAgents = append(loaderAgents, fd)
+	}
+	loader, err := adkagent.NewMultiLoader(loaderAgents[0], loaderAgents[1:]...)
 	if err != nil {
 		return nil, fmt.Errorf("creating multi loader: %w", err)
 	}

@@ -143,3 +143,32 @@ func TestExtractTextFromValue(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildInputStruct_StopAnchors(t *testing.T) {
+	r := &ReasoningEngineRunner{}
+	state := map[string]any{
+		"stop_latitude":     37.9070,
+		"stop_longitude":    -122.3820,
+		"day_end_latitude":  37.9070,
+		"day_end_longitude": -122.3820,
+		"stop_anchors": []any{
+			map[string]any{"name": "Richmond", "latitude": 37.9070, "longitude": -122.3820, "role": "destination"},
+			map[string]any{"name": "Ayala Cove", "latitude": 37.8705, "longitude": -122.4345, "role": "stopover"},
+		},
+	}
+	if err := r.CreateSession(context.Background(), "projects/p/locations/l/reasoningEngines/1", "harbourmaster", "system", "sess-multi", state); err != nil {
+		t.Fatalf("CreateSession error: %v", err)
+	}
+	s, err := r.buildInputStruct("Research Richmond", "harbourmaster", "system", "sess-multi")
+	if err != nil {
+		t.Fatalf("buildInputStruct with stop_anchors failed: %v", err)
+	}
+	stField := s.Fields["state"].GetStructValue()
+	if stField == nil {
+		t.Fatalf("expected state struct in payload, got %+v", s)
+	}
+	anchorsList := stField.Fields["stop_anchors"].GetListValue()
+	if anchorsList == nil || len(anchorsList.Values) != 2 {
+		t.Fatalf("expected 2 stop_anchors in structpb state, got %+v", stField.Fields["stop_anchors"])
+	}
+}

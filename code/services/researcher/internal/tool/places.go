@@ -382,9 +382,13 @@ func (p *PlacesProvider) FindPlaces(ctx agent.Context, args PlacesArgs) (PlacesR
 	}, nil
 }
 
+var verifiedPlacesMu sync.Mutex
+
 // mergeVerifiedPlaces deduplicates and appends newly discovered PlaceResults into
 // session state under StateKeyVerifiedPlaces ("verified_places").
 func mergeVerifiedPlaces(ctx agent.Context, incoming []PlaceResult) []PlaceResult {
+	verifiedPlacesMu.Lock()
+	defer verifiedPlacesMu.Unlock()
 	var existing []PlaceResult
 	if raw, ok := getSessionState(ctx, StateKeyVerifiedPlaces); ok {
 		if prev, okCast := raw.([]PlaceResult); okCast {
