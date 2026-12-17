@@ -529,3 +529,113 @@ func TestEvaluate_TimeRangesAcrossAlerts(t *testing.T) {
 		})
 	}
 }
+
+func TestEvaluateWithOptions_SingleDay(t *testing.T) {
+	ts48 := make48hTimestamps()
+	fill48 := func(val float64, overrides map[int]float64) []float64 {
+		s := make([]float64, 48)
+		for i := range s {
+			s[i] = val
+		}
+		for k, v := range overrides {
+			s[k] = v
+		}
+		return s
+	}
+
+	nextDayOnlyWeather := model.WeatherSummary{
+		WindSpeedKt: 10,
+		HourlyTime:  ts48,
+		HourlyWind: fill48(6, map[int]float64{
+			35: 6, 36: 9, 37: 12, 38: 15, 39: 17, 40: 18, 41: 20,
+		}),
+		HourlyGusts:  fill48(9, map[int]float64{41: 36}),
+		HourlyPrecip: fill48(0, map[int]float64{41: 0.22}),
+	}
+	nextDayTides := []byte(`{"events":[
+		{"time":"2026-12-17 06:00","type":"H","height_ft":6.0},
+		{"time":"2026-12-17 13:00","type":"L","height_ft":1.0},
+		{"time":"2026-12-18 07:00","type":"H","height_ft":12.5}
+	]}`)
+
+	sameDayAndNextDayWeather := model.WeatherSummary{
+		WindSpeedKt: 16,
+		HourlyTime:  ts48,
+		HourlyWind: fill48(5, map[int]float64{
+			10: 6, 11: 8, 12: 10, 13: 12, 14: 14, 15: 16,
+			40: 24,
+		}),
+		HourlyPrecip: fill48(0, map[int]float64{41: 0.25}),
+	}
+
+	midnightSpanWeather := model.WeatherSummary{
+		WindSpeedKt: 12,
+		HourlyTime:  ts48,
+		HourlyWind: fill48(6, map[int]float64{
+			21: 6, 22: 9, 23: 12, 24: 14, 25: 15, 26: 16,
+		}),
+	}
+
+	tests := []struct {
+		name         string
+		weather      model.WeatherSummary
+		tides        []byte
+		singleDay    bool
+		wantCount    int
+		wantSubstr   string
+		forbidSubstr string
+	}{
+		{
+			name:       "multi-day includes next-day wind, precip, surge, and tide alerts",
+			weather:    nextDayOnlyWeather,
+			tides:      nextDayTides,
+			singleDay:  false,
+			wantCount:  4,
+			wantSubstr: "next day",
+		},
+		{
+			name:         "single-day day trip suppresses all next-day-only weather and tide alerts",
+			weather:      nextDayOnlyWeather,
+			tides:        nextDayTides,
+			singleDay:    true,
+			wantCount:    0,
+			forbidSubstr: "next day",
+		},
+		{
+			name:         "single-day keeps voyage-day surge while dropping next-day peak wind and precip",
+			weather:      sameDayAndNextDayWeather,
+			singleDay:    true,
+			wantCount:    1,
+			wantSubstr:   "between 10:00 and 15:00",
+			forbidSubstr: "next day",
+		},
+		{
+			name:         "single-day suppresses surge that only reaches doubling threshold after midnight",
+			weather:      midnightSpanWeather,
+			singleDay:    true,
+			wantCount:    0,
+			forbidSubstr: "next day",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			alerts := EvaluateWithOptions(mustMarshalWeather(t, tc.weather), tc.tides, EvalOptions{SingleDay: tc.singleDay})
+			if len(alerts) != tc.wantCount {
+				t.Fatalf("got %d alerts, want %d: %+v", len(alerts), tc.wantCount, alerts)
+			}
+			var combined strings.Builder
+			for _, a := range alerts {
+				combined.WriteString(a.Message)
+				combined.WriteByte('\n')
+			}
+			all := combined.String()
+			if tc.wantSubstr != "" && !strings.Contains(all, tc.wantSubstr) {
+				t.Errorf("expected alerts to contain %q, got %q", tc.wantSubstr, all)
+			}
+			if tc.forbidSubstr != "" && strings.Contains(all, tc.forbidSubstr) {
+				t.Errorf("expected alerts not to contain %q, got %q", tc.forbidSubstr, all)
+			}
+		})
+	}
+}

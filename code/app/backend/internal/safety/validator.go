@@ -65,16 +65,33 @@ const (
 	adverseWindModerateKt = 5.0
 )
 
+// EvalOptions controls the forecast window considered by deterministic safety checks.
+type EvalOptions struct {
+	// SingleDay restricts hourly weather and tide checks to the first calendar
+	// day (omitting next-day hours from 48-hour forecasts). Set for day trips
+	// where the vessel returns to port the same day.
+	SingleDay bool
+}
+
 // Evaluate runs the deterministic numeric and time-series threshold checks over
 // the forecast and returns the alerts they imply. Peak values across the 48h
 // hourly forecast are used (falling back to the summary values) so a brief
 // spike is not missed. Malformed or empty inputs yield no alerts rather than an error.
 func Evaluate(weatherJSON, tidesJSON []byte) []Alert {
+	return EvaluateWithOptions(weatherJSON, tidesJSON, EvalOptions{})
+}
+
+// EvaluateWithOptions runs the deterministic safety checks with optional window
+// constraints such as restricting day trips to the voyage day itself.
+func EvaluateWithOptions(weatherJSON, tidesJSON []byte, opts EvalOptions) []Alert {
 	var alerts []Alert
 
 	var w model.WeatherSummary
 	if len(weatherJSON) > 0 {
 		_ = json.Unmarshal(weatherJSON, &w)
+	}
+	if opts.SingleDay {
+		w = TrimWeatherToSingleDay(w)
 	}
 
 	// Peak sustained wind (knots). Gusts are excluded: the rule is on wind speed.
@@ -172,7 +189,7 @@ func Evaluate(weatherJSON, tidesJSON []byte) []Alert {
 	}
 
 	// Tidal range.
-	if r, ok := tidalRange(tidesJSON); ok && r > tideRangeWarningFt {
+	if r, ok := tidalRange(tidesJSON, opts.SingleDay); ok && r > tideRangeWarningFt {
 		alerts = append(alerts, Alert{
 			Severity: "warning", Category: "tides", Icon: "water",
 			Message: fmt.Sprintf("Tidal range is %.1f ft (exceeds %.0f ft), producing strong tidal streams.", r, tideRangeWarningFt),
@@ -1055,9 +1072,79 @@ func angularDiff(a, b float64) float64 {
 	return diff
 }
 
+// SingleDayHourLimit returns the number of leading hourly slots belonging to
+// the first calendar day of w (handling DST 23h/25h days when HourlyTime is
+// populated, or defaulting to 24 hours).
+func SingleDayHourLimit(w model.WeatherSummary) int {
+	if len(w.HourlyTime) > 0 {
+		if base, ok := parseHourlyTimestamp(w.HourlyTime[0]); ok {
+			baseDate := base.Format("2006-01-02")
+			n := 0
+			for n < len(w.HourlyTime) {
+				t, valid := parseHourlyTimestamp(w.HourlyTime[n])
+				if !valid || t.Format("2006-01-02") != baseDate {
+					break
+				}
+				n++
+			}
+			if n > 0 {
+				return n
+			}
+		}
+	}
+	return 24
+}
+
+func trimSlice[T any](s []T, limit int) []T {
+	if len(s) <= limit {
+		return s
+	}
+	return s[:limit]
+}
+
+// TrimWeatherToSingleDay returns a copy of w with all hourly series capped to
+// the first calendar day, omitting next-day hours from 48-hour forecasts.
+func TrimWeatherToSingleDay(w model.WeatherSummary) model.WeatherSummary {
+	limit := SingleDayHourLimit(w)
+	w.HourlyTime = trimSlice(w.HourlyTime, limit)
+	w.HourlyWind = trimSlice(w.HourlyWind, limit)
+	w.HourlyWindDir = trimSlice(w.HourlyWindDir, limit)
+	w.HourlyConditions = trimSlice(w.HourlyConditions, limit)
+	w.HourlyTemp = trimSlice(w.HourlyTemp, limit)
+	w.HourlyGusts = trimSlice(w.HourlyGusts, limit)
+	w.HourlyPrecip = trimSlice(w.HourlyPrecip, limit)
+	w.HourlyWaveHeight = trimSlice(w.HourlyWaveHeight, limit)
+	w.HourlyWavePeriod = trimSlice(w.HourlyWavePeriod, limit)
+	w.HourlyWaveDir = trimSlice(w.HourlyWaveDir, limit)
+	if w.StartWaves != nil {
+		sw := *w.StartWaves
+		sw.HourlyHeight = trimSlice(sw.HourlyHeight, limit)
+		sw.HourlyPeriod = trimSlice(sw.HourlyPeriod, limit)
+		sw.HourlyDir = trimSlice(sw.HourlyDir, limit)
+		w.StartWaves = &sw
+	}
+	if w.EndWaves != nil {
+		ew := *w.EndWaves
+		ew.HourlyHeight = trimSlice(ew.HourlyHeight, limit)
+		ew.HourlyPeriod = trimSlice(ew.HourlyPeriod, limit)
+		ew.HourlyDir = trimSlice(ew.HourlyDir, limit)
+		w.EndWaves = &ew
+	}
+	return w
+}
+
+func datePrefix(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 10 && s[4] == '-' && s[7] == '-' {
+		return s[:10]
+	}
+	return ""
+}
+
 // tidalRange returns the max-minus-min tide-event height, and whether enough
-// data was present to compute it.
-func tidalRange(tidesJSON []byte) (float64, bool) {
+// data was present to compute it. When singleDay is true and events carry date
+// timestamps, only events on the first calendar date are included.
+func tidalRange(tidesJSON []byte, singleDay bool) (float64, bool) {
 	if len(tidesJSON) == 0 {
 		return 0, false
 	}
@@ -1065,8 +1152,30 @@ func tidalRange(tidesJSON []byte) (float64, bool) {
 	if err := json.Unmarshal(tidesJSON, &t); err != nil || len(t.Events) == 0 {
 		return 0, false
 	}
-	min, max := t.Events[0].HeightFt, t.Events[0].HeightFt
-	for _, e := range t.Events[1:] {
+	events := t.Events
+	if singleDay {
+		var baseDate string
+		for _, e := range events {
+			if d := datePrefix(e.Time); d != "" {
+				baseDate = d
+				break
+			}
+		}
+		if baseDate != "" {
+			filtered := make([]tideEvent, 0, len(events))
+			for _, e := range events {
+				d := datePrefix(e.Time)
+				if d == "" || d == baseDate {
+					filtered = append(filtered, e)
+				}
+			}
+			if len(filtered) > 0 {
+				events = filtered
+			}
+		}
+	}
+	min, max := events[0].HeightFt, events[0].HeightFt
+	for _, e := range events[1:] {
 		if e.HeightFt < min {
 			min = e.HeightFt
 		}

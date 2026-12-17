@@ -903,9 +903,19 @@ func buildLookoutPrompt(day *model.VoyageDay, briefing *model.Briefing, distNM, 
 		travelTableInfo = sb.String()
 	}
 
+	isDayTrip := (day != nil && day.DayType == model.DayTypeDayTrip) || totalDays == 1
+	targetDateYMD := ""
+	if day != nil && !day.TargetDate.IsZero() {
+		targetDateYMD = day.TargetDate.Format("2006-01-02")
+	}
+
 	weatherJSON := "{}"
 	if len(briefing.WeatherSummary) > 0 {
-		weatherJSON = string(briefing.WeatherSummary)
+		if isDayTrip {
+			weatherJSON = trimWeatherJSONToSingleDay(briefing.WeatherSummary)
+		} else {
+			weatherJSON = string(briefing.WeatherSummary)
+		}
 	}
 	sunJSON := "{}"
 	if len(briefing.SunPhase) > 0 {
@@ -913,10 +923,18 @@ func buildLookoutPrompt(day *model.VoyageDay, briefing *model.Briefing, distNM, 
 	}
 	tidesJSON := "{}"
 	if len(briefing.Tides) > 0 {
-		tidesJSON = string(briefing.Tides)
+		if isDayTrip {
+			tidesJSON = trimTidesJSONToSingleDay(briefing.Tides, targetDateYMD)
+		} else {
+			tidesJSON = string(briefing.Tides)
+		}
 	}
 
-	constraintsBlock := formatSafetyConstraints(safety.Evaluate(briefing.WeatherSummary, briefing.Tides))
+	constraintsBlock := formatSafetyConstraints(safety.EvaluateWithOptions(
+		briefing.WeatherSummary,
+		briefing.Tides,
+		safety.EvalOptions{SingleDay: isDayTrip},
+	))
 
 	locationInfo := startLoc
 	if day.StartLatitude != 0 || day.StartLongitude != 0 {
@@ -941,20 +959,29 @@ func buildLookoutPrompt(day *model.VoyageDay, briefing *model.Briefing, distNM, 
 		routeWaypointsInfo += fmt.Sprintf("\nPilot Notes & Local Notices to Mariners (surface any valid local_notices as navigation alerts):\n%s\n", strings.TrimSpace(string(briefing.PilotNotes)))
 	}
 
+	windowNote := "Note: Weather and Tide data covers 48 hours starting from this date"
+	weatherHeading := "Weather (48h hourly forecast):"
+	tidesHeading := "Tides (48h hourly forecast):"
+	if isDayTrip {
+		windowNote = "Day trip — same-day return; Weather and Tide data covers 24 hours for this date only. Do NOT generate next-day weather or tide alerts."
+		weatherHeading = "Weather (24h hourly forecast):"
+		tidesHeading = "Tides (24h forecast):"
+	}
+
 	return fmt.Sprintf(`Analyze the following voyage day data, planned passage route (if provided), and official hydrographic publications for maritime safety concerns, hazards along the route, and local recommendations. When an intended planned route is provided, evaluate safety, tidal streams, and adverse weather against the route's specific headings and waypoints. Return a JSON array of alerts.
 
 Departure Location: %s
-Date: %s (Note: Weather and Tide data covers 48 hours starting from this date)
+Date: %s (%s)
 Day position: %d of %d%s
 Transit distance: %s%s%s
 
-Weather (48h hourly forecast):
+%s
 %s
 
 Sun Phase:
 %s
 
-Tides (48h hourly forecast):
+%s
 %s
 
 %s
@@ -962,17 +989,110 @@ Tides (48h hourly forecast):
 Return ONLY the JSON array of alerts. If no concerns or significant trends, return [].`,
 		locationInfo,
 		day.TargetDate.Format("January 2, 2006"),
+		windowNote,
 		dayPosition,
 		totalDays,
 		nextStopInfo,
 		distInfo,
 		travelTableInfo,
 		routeWaypointsInfo,
+		weatherHeading,
 		weatherJSON,
 		sunJSON,
+		tidesHeading,
 		tidesJSON,
 		constraintsBlock,
 	)
+}
+
+func trimWeatherJSONToSingleDay(raw []byte) string {
+	var ws model.WeatherSummary
+	if err := json.Unmarshal(raw, &ws); err != nil {
+		return string(raw)
+	}
+	limit := safety.SingleDayHourLimit(ws)
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return string(raw)
+	}
+	trimMapHourly := func(m map[string]any) {
+		for k, v := range m {
+			if !strings.HasPrefix(k, "hourly_") {
+				continue
+			}
+			if arr, ok := v.([]any); ok && len(arr) > limit {
+				m[k] = arr[:limit]
+			}
+		}
+	}
+	trimMapHourly(obj)
+	for _, waveKey := range []string{"start_waves", "end_waves"} {
+		if sub, ok := obj[waveKey].(map[string]any); ok {
+			trimMapHourly(sub)
+		}
+	}
+	b, err := json.Marshal(obj)
+	if err != nil {
+		return string(raw)
+	}
+	return string(b)
+}
+
+func trimTidesJSONToSingleDay(raw []byte, targetDate string) string {
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return string(raw)
+	}
+	extractDate := func(s string) string {
+		s = strings.TrimSpace(s)
+		if len(s) >= 10 && s[4] == '-' && s[7] == '-' {
+			return s[:10]
+		}
+		return ""
+	}
+	for _, key := range []string{"events", "tides"} {
+		arr, ok := obj[key].([]any)
+		if !ok || len(arr) == 0 {
+			continue
+		}
+		dayPrefix := targetDate
+		if dayPrefix == "" {
+			for _, item := range arr {
+				if ev, ok := item.(map[string]any); ok {
+					if ts, ok := ev["time"].(string); ok {
+						if d := extractDate(ts); d != "" {
+							dayPrefix = d
+							break
+						}
+					}
+				}
+			}
+		}
+		if dayPrefix == "" {
+			continue
+		}
+		filtered := make([]any, 0, len(arr))
+		for _, item := range arr {
+			ev, ok := item.(map[string]any)
+			if !ok {
+				filtered = append(filtered, item)
+				continue
+			}
+			ts, _ := ev["time"].(string)
+			d := extractDate(ts)
+			if d == "" || d == dayPrefix {
+				filtered = append(filtered, item)
+			}
+		}
+		if len(filtered) > 0 {
+			obj[key] = filtered
+		}
+	}
+	b, err := json.Marshal(obj)
+	if err != nil {
+		return string(raw)
+	}
+	return string(b)
 }
 
 func formatSafetyConstraints(alerts []safety.Alert) string {

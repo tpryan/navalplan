@@ -2,8 +2,10 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
+	"time"
 
 	"app/internal/model"
 )
@@ -527,5 +529,102 @@ func TestResolveGPXTrackNameAndMultiPlanComparison(t *testing.T) {
 	}
 	if len(ev.candidate.AlongRouteProfile) == 0 || !contains(ev.candidate.AlongRouteProfile[0], "Flooding") {
 		t.Errorf("expected AlongRouteProfile with time-stepped wind and tide stage, got %v", ev.candidate.AlongRouteProfile)
+	}
+}
+
+func TestBuildLookoutPrompt_DayTripScopesToSingleDay(t *testing.T) {
+	hourlyTime := make([]string, 48)
+	hourlyWind := make([]float64, 48)
+	hourlyPrecip := make([]float64, 48)
+	for i := 0; i < 24; i++ {
+		hourlyTime[i] = fmt.Sprintf("2026-12-17T%02d:00", i)
+		hourlyWind[i] = 6
+	}
+	for i := 0; i < 24; i++ {
+		hourlyTime[24+i] = fmt.Sprintf("2026-12-18T%02d:00", i)
+		hourlyWind[24+i] = 6
+	}
+	hourlyWind[40] = 20
+	hourlyPrecip[40] = 0.22
+
+	weatherBytes, err := json.Marshal(model.WeatherSummary{
+		WindSpeedKt:  8,
+		HourlyTime:   hourlyTime,
+		HourlyWind:   hourlyWind,
+		HourlyPrecip: hourlyPrecip,
+	})
+	if err != nil {
+		t.Fatalf("marshal weather: %v", err)
+	}
+	briefing := &model.Briefing{
+		WeatherSummary: weatherBytes,
+		Tides: []byte(`{"station_name":"Richmond","events":[
+			{"time":"2026-12-17 06:00","type":"H","height_ft":6.2},
+			{"time":"2026-12-17 14:00","type":"L","height_ft":0.4},
+			{"time":"2026-12-18 07:00","type":"H","height_ft":12.0}
+		]}`),
+	}
+
+	targetDate := time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name          string
+		day           *model.VoyageDay
+		totalDays     int
+		wantSubstrs   []string
+		forbidSubstrs []string
+	}{
+		{
+			name: "single-day trip trims prompt and constraints to 24h",
+			day: &model.VoyageDay{
+				TargetDate:        targetDate,
+				DayType:           model.DayTypeDayTrip,
+				StartLocationName: "Richmond",
+				EndLocationName:   "Richmond",
+			},
+			totalDays: 1,
+			wantSubstrs: []string{
+				"Weather (24h hourly forecast):",
+				"Tides (24h forecast):",
+				"Do NOT generate next-day weather or tide alerts.",
+				"[] (deterministic wind/wave/wave-period/tide checks ran and triggered no alerts)",
+			},
+			forbidSubstrs: []string{
+				"2026-12-18",
+				"next day",
+			},
+		},
+		{
+			name: "multi-day stop retains 48h window and next-day alerts",
+			day: &model.VoyageDay{
+				TargetDate:        targetDate,
+				DayType:           model.DayTypeLandfall,
+				StartLocationName: "Richmond",
+				EndLocationName:   "Angel Island",
+			},
+			totalDays: 2,
+			wantSubstrs: []string{
+				"Weather (48h hourly forecast):",
+				"Tides (48h hourly forecast):",
+				"2026-12-18",
+				"next day",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prompt := buildLookoutPrompt(tt.day, briefing, 4.2, 225, true, 1, tt.totalDays)
+			for _, sub := range tt.wantSubstrs {
+				if !contains(prompt, sub) {
+					t.Errorf("prompt missing %q", sub)
+				}
+			}
+			for _, sub := range tt.forbidSubstrs {
+				if contains(prompt, sub) {
+					t.Errorf("prompt unexpectedly contained %q", sub)
+				}
+			}
+		})
 	}
 }
