@@ -1,8 +1,12 @@
 package safety
 
 import (
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
+
+	"app/internal/model"
 )
 
 // alertsBy indexes alerts by severity for convenient assertions.
@@ -180,5 +184,348 @@ func TestEvaluateHeadings(t *testing.T) {
 	}
 	if !strings.Contains(alerts[1].Message, "Leg 2 (Sound)") {
 		t.Errorf("expected segment name in alert message, got %q", alerts[1].Message)
+	}
+}
+
+func make48hTimestamps() []string {
+	out := make([]string, 48)
+	for i := 0; i < 24; i++ {
+		out[i] = fmt.Sprintf("2026-12-17T%02d:00", i)
+	}
+	for i := 0; i < 24; i++ {
+		out[24+i] = fmt.Sprintf("2026-12-18T%02d:00", i)
+	}
+	return out
+}
+
+func mustMarshalWeather(t *testing.T, w model.WeatherSummary) []byte {
+	t.Helper()
+	b, err := json.Marshal(w)
+	if err != nil {
+		t.Fatalf("json.Marshal(WeatherSummary): %v", err)
+	}
+	return b
+}
+
+func TestEvaluate_WindSpeedSurge(t *testing.T) {
+	ts48 := make48hTimestamps()
+
+	makeWind := func(n int, fill float64, overrides map[int]float64) []float64 {
+		s := make([]float64, n)
+		for i := range s {
+			s[i] = fill
+		}
+		for k, v := range overrides {
+			s[k] = v
+		}
+		return s
+	}
+	makeDir := func(n int, fill string, overrides map[int]string) []string {
+		s := make([]string, n)
+		for i := range s {
+			s[i] = fill
+		}
+		for k, v := range overrides {
+			s[k] = v
+		}
+		return s
+	}
+
+	tests := []struct {
+		name     string
+		weather  model.WeatherSummary
+		wantMsg  string
+		wantIcon string
+	}{
+		{
+			name: "same-day surge includes time range, direction shift, and gusts",
+			weather: model.WeatherSummary{
+				HourlyTime: ts48,
+				HourlyWind: makeWind(48, 5, map[int]float64{
+					10: 6, 11: 8, 12: 10, 13: 12, 14: 14, 15: 16,
+				}),
+				HourlyWindDir: makeDir(48, "SE", map[int]string{
+					13: "S", 14: "SW", 15: "WNW",
+				}),
+				HourlyGusts: makeWind(48, 8, map[int]float64{
+					14: 20, 15: 24,
+				}),
+			},
+			wantMsg:  "Wind speed more than doubles from 6 to 16 knots between 10:00 and 15:00 (5 hours), shifting SE to WNW with gusts to 24 knots.",
+			wantIcon: "air",
+		},
+		{
+			name: "exact double over 1 hour uses singular hour and steady direction",
+			weather: model.WeatherSummary{
+				HourlyTime: ts48[:24],
+				HourlyWind: makeWind(24, 5, map[int]float64{
+					14: 8, 15: 16,
+				}),
+				HourlyWindDir: makeDir(24, "W", nil),
+			},
+			wantMsg:  "Wind speed doubles from 8 to 16 knots between 14:00 and 15:00 (1 hour), from W.",
+			wantIcon: "air",
+		},
+		{
+			name: "flat lead-in hours are trimmed to actual onset",
+			weather: model.WeatherSummary{
+				HourlyTime: ts48[:24],
+				HourlyWind: makeWind(24, 6, map[int]float64{
+					11: 10, 12: 16, 13: 16,
+				}),
+			},
+			wantMsg:  "Wind speed more than doubles from 6 to 16 knots between 10:00 and 12:00 (2 hours).",
+			wantIcon: "air",
+		},
+		{
+			name: "continues to peak within 6h window rather than stopping at first 16kt hour",
+			weather: model.WeatherSummary{
+				HourlyTime: ts48[:24],
+				HourlyWind: makeWind(24, 5, map[int]float64{
+					8: 6, 9: 8, 10: 10, 11: 12, 12: 14, 13: 16, 14: 19,
+				}),
+			},
+			wantMsg:  "Wind speed more than doubles from 6 to 19 knots between 08:00 and 14:00 (6 hours).",
+			wantIcon: "air",
+		},
+		{
+			name: "prefers voyage-day surge over next-day surge",
+			weather: model.WeatherSummary{
+				HourlyTime: ts48,
+				HourlyWind: makeWind(48, 5, map[int]float64{
+					10: 6, 14: 16,
+					30: 6, 34: 22,
+				}),
+			},
+			wantMsg:  "Wind speed more than doubles from 6 to 16 knots between 10:00 and 14:00 (4 hours).",
+			wantIcon: "air",
+		},
+		{
+			name: "surge spanning midnight tags next day",
+			weather: model.WeatherSummary{
+				HourlyTime: ts48,
+				HourlyWind: makeWind(48, 5, map[int]float64{
+					21: 6, 22: 9, 23: 12, 24: 14, 25: 15, 26: 16,
+				}),
+			},
+			wantMsg:  "Wind speed more than doubles from 6 to 16 knots between 21:00 and 02:00 next day (5 hours).",
+			wantIcon: "air",
+		},
+		{
+			name: "next-day-only surge tags next day",
+			weather: model.WeatherSummary{
+				HourlyTime: ts48,
+				HourlyWind: makeWind(48, 5, map[int]float64{
+					30: 6, 35: 17,
+				}),
+			},
+			wantMsg:  "Wind speed more than doubles from 6 to 17 knots between 06:00 and 11:00 next day (5 hours).",
+			wantIcon: "air",
+		},
+		{
+			name: "legacy weather without hourly_time derives clock range from indices",
+			weather: model.WeatherSummary{
+				HourlyWind: makeWind(24, 5, map[int]float64{
+					10: 6, 15: 16,
+				}),
+			},
+			wantMsg:  "Wind speed more than doubles from 6 to 16 knots between 10:00 and 15:00 (5 hours).",
+			wantIcon: "air",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			alerts := Evaluate(mustMarshalWeather(t, tc.weather), nil)
+			var matched *Alert
+			for i := range alerts {
+				if strings.HasPrefix(alerts[i].Message, "Wind speed ") {
+					matched = &alerts[i]
+					break
+				}
+			}
+			if matched == nil {
+				t.Fatalf("expected wind surge alert, got %+v", alerts)
+			}
+			if matched.Message != tc.wantMsg {
+				t.Errorf("message =\n  %q\nwant:\n  %q", matched.Message, tc.wantMsg)
+			}
+			if matched.Icon != tc.wantIcon {
+				t.Errorf("icon = %q, want %q", matched.Icon, tc.wantIcon)
+			}
+			if matched.Severity != "warning" || matched.Category != "weather" {
+				t.Errorf("severity/category = %q/%q, want warning/weather", matched.Severity, matched.Category)
+			}
+		})
+	}
+}
+
+func TestEvaluate_WindSurgeAndTempDropBothFire(t *testing.T) {
+	w := model.WeatherSummary{
+		HourlyTime: make48hTimestamps()[:24],
+		HourlyWind: func() []float64 {
+			s := make([]float64, 24)
+			for i := range s {
+				s[i] = 6
+			}
+			s[15] = 17
+			return s
+		}(),
+		HourlyTemp: func() []float64 {
+			s := make([]float64, 24)
+			for i := range s {
+				s[i] = 70
+			}
+			s[14] = 72
+			s[18] = 54
+			return s
+		}(),
+	}
+
+	alerts := Evaluate(mustMarshalWeather(t, w), nil)
+	var sawWind, sawTemp bool
+	for _, a := range alerts {
+		if strings.HasPrefix(a.Message, "Wind speed ") && a.Icon == "air" {
+			sawWind = true
+		}
+		if strings.Contains(a.Message, "Sharp temperature drop of 18°F (72°F to 54°F) between 14:00 and 18:00") && a.Icon == "thermostat" {
+			sawTemp = true
+		}
+	}
+	if !sawWind || !sawTemp {
+		t.Errorf("expected both wind surge (air) and temp drop (thermostat) alerts, got %+v", alerts)
+	}
+}
+
+func TestEvaluate_TimeRangesAcrossAlerts(t *testing.T) {
+	ts := make48hTimestamps()[:24]
+	fillFloats := func(val float64, overrides map[int]float64) []float64 {
+		s := make([]float64, 24)
+		for i := range s {
+			s[i] = val
+		}
+		for k, v := range overrides {
+			s[k] = v
+		}
+		return s
+	}
+	fillStrings := func(val string, overrides map[int]string) []string {
+		s := make([]string, 24)
+		for i := range s {
+			s[i] = val
+		}
+		for k, v := range overrides {
+			s[k] = v
+		}
+		return s
+	}
+
+	tests := []struct {
+		name         string
+		weather      model.WeatherSummary
+		wantSeverity string
+		wantSubstrs  []string
+	}{
+		{
+			name: "peak wind warning includes peak hour, direction, gusts, and range",
+			weather: model.WeatherSummary{
+				WindSpeedKt:   22,
+				WindDirection: "W",
+				HourlyTime:    ts,
+				HourlyWind:    fillFloats(10, map[int]float64{13: 18, 14: 20, 15: 22, 16: 19}),
+				HourlyWindDir: fillStrings("W", map[int]string{15: "WNW"}),
+				HourlyGusts:   fillFloats(14, map[int]float64{15: 29}),
+			},
+			wantSeverity: "warning",
+			wantSubstrs:  []string{"peaks at 22 knots from WNW (gusts to 29 knots) around 15:00", "from 13:00–16:00"},
+		},
+		{
+			name: "sudden 3h wind deterioration includes time range, direction shift, and gusts",
+			weather: model.WeatherSummary{
+				HourlyTime:    ts,
+				HourlyWind:    fillFloats(12, map[int]float64{11: 12, 12: 24, 13: 35}),
+				HourlyWindDir: fillStrings("SW", map[int]string{13: "NW"}),
+				HourlyGusts:   fillFloats(15, map[int]float64{13: 44}),
+			},
+			wantSeverity: "danger",
+			wantSubstrs:  []string{"Sudden severe wind deterioration", "between 11:00 and 13:00 (2 hours)", "shifting SW to NW with gusts to 44 knots"},
+		},
+		{
+			name: "abrupt wind direction shift trims unchanged lead-in hours",
+			weather: model.WeatherSummary{
+				HourlyTime:    ts,
+				HourlyWind:    fillFloats(12, map[int]float64{11: 14, 13: 15}),
+				HourlyWindDir: fillStrings("SW", map[int]string{13: "NE", 14: "NE", 15: "NE"}),
+			},
+			wantSeverity: "warning",
+			wantSubstrs:  []string{"Major wind shift of 180° (SW to NE)", "between 12:00 and 13:00", "up to 15 knots"},
+		},
+		{
+			name: "gradual wind direction shift spans full rotation window",
+			weather: model.WeatherSummary{
+				HourlyTime:    ts,
+				HourlyWind:    fillFloats(12, map[int]float64{11: 14, 12: 14, 13: 15}),
+				HourlyWindDir: fillStrings("SW", map[int]string{12: "W", 13: "NE", 14: "NE", 15: "NE"}),
+			},
+			wantSeverity: "warning",
+			wantSubstrs:  []string{"Major wind shift of 180° (SW to NE)", "between 11:00 and 13:00", "up to 15 knots"},
+		},
+		{
+			name: "precipitation warning includes heavy rain window and peak time",
+			weather: model.WeatherSummary{
+				HourlyTime:   ts,
+				HourlyPrecip: fillFloats(0, map[int]float64{14: 0.15, 15: 0.25, 16: 0.12}),
+			},
+			wantSeverity: "warning",
+			wantSubstrs:  []string{"Significant precipitation forecast from 14:00–16:00", "peaks at 0.25 in/hr around 15:00"},
+		},
+		{
+			name: "opposing wind and waves includes time range",
+			weather: model.WeatherSummary{
+				HourlyTime:       ts,
+				HourlyWind:       fillFloats(10, map[int]float64{12: 16, 13: 17, 14: 16}),
+				HourlyWindDir:    fillStrings("N", nil),
+				HourlyWaveHeight: fillFloats(2, map[int]float64{12: 4, 13: 4.5, 14: 4}),
+				HourlyWaveDir:    fillFloats(180, nil),
+			},
+			wantSeverity: "warning",
+			wantSubstrs:  []string{"Opposing wind (N at 17 knots)", "from 12:00–14:00"},
+		},
+		{
+			name: "steep seas includes height, period, and time range",
+			weather: model.WeatherSummary{
+				HourlyTime:       ts,
+				HourlyWaveHeight: fillFloats(4, map[int]float64{8: 11, 9: 12, 10: 11}),
+				HourlyWavePeriod: fillFloats(12, map[int]float64{8: 9, 9: 8, 10: 9}),
+			},
+			wantSeverity: "danger",
+			wantSubstrs:  []string{"Short wave period (8s, <= 10s)", "12.0 ft", "from 08:00–10:00"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			alerts := Evaluate(mustMarshalWeather(t, tc.weather), nil)
+			found := false
+			for _, a := range alerts {
+				if a.Severity != tc.wantSeverity {
+					continue
+				}
+				allMatch := true
+				for _, sub := range tc.wantSubstrs {
+					if !strings.Contains(a.Message, sub) {
+						allMatch = false
+						break
+					}
+				}
+				if allMatch {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("expected alert with severity=%q containing %v, got %+v", tc.wantSeverity, tc.wantSubstrs, alerts)
+			}
+		})
 	}
 }

@@ -4659,7 +4659,7 @@ function generateHourlyTimelineHTML(weather, sun = {}) {
 
     const sample = (arr, i, def = undefined) => {
         if (!arr || arr.length === 0) return def;
-        if (arr.length === 24) return arr[i] !== undefined ? arr[i] : def;
+        if (arr.length >= 24) return arr[i] !== undefined ? arr[i] : def;
         const idx = Math.min(Math.floor(i * arr.length / 24), arr.length - 1);
         return arr[idx] !== undefined ? arr[idx] : def;
     };

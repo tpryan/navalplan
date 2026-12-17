@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"app/internal/model"
 )
@@ -78,58 +79,40 @@ func Evaluate(weatherJSON, tidesJSON []byte) []Alert {
 
 	// Peak sustained wind (knots). Gusts are excluded: the rule is on wind speed.
 	peakWind := w.WindSpeedKt
-	for _, v := range w.HourlyWind {
-		if v > peakWind {
+	peakWindIdx := -1
+	for i, v := range w.HourlyWind {
+		if v > peakWind || (peakWindIdx < 0 && v >= peakWind && v > 0) {
 			peakWind = v
+			peakWindIdx = i
 		}
 	}
-	switch {
-	case peakWind > windDangerKt:
-		alerts = append(alerts, Alert{
-			Severity: "danger", Category: "weather", Icon: "storm",
-			Message: fmt.Sprintf("Forecast wind peaks at %.0f knots, exceeding the %.0f-knot danger threshold.", peakWind, windDangerKt),
-			Action:  "Postpone departure and secure the vessel until winds subside.",
-		})
-	case peakWind >= windWarningKt:
-		alerts = append(alerts, Alert{
-			Severity: "warning", Category: "weather", Icon: "air",
-			Message: fmt.Sprintf("Forecast wind peaks at %.0f knots (%.0f-%.0f knot warning range).", peakWind, windWarningKt, windDangerKt),
-			Action:  "Reef early and expect a strenuous, uncomfortable passage.",
-		})
+	if alert, ok := buildPeakWindAlert(w, peakWind, peakWindIdx); ok {
+		alerts = append(alerts, alert)
 	}
 
 	// Peak wave height (feet). Skipped entirely where the wave model has no
 	// coverage: those readings are absent, not calm, and treating them as 0 ft
 	// would silently suppress every sea-state alert for the stop.
 	peakWave := w.WaveHeightFt
-	for _, v := range w.HourlyWaveHeight {
-		if v > peakWave {
+	peakWaveIdx := -1
+	for i, v := range w.HourlyWaveHeight {
+		if v > peakWave || (peakWaveIdx < 0 && v >= peakWave && v > 0) {
 			peakWave = v
+			peakWaveIdx = i
 		}
 	}
-	switch {
-	case w.WaveDataUnavailable:
-		// No sea-state judgement is possible here.
-	case peakWave > waveDangerFt:
-		alerts = append(alerts, Alert{
-			Severity: "danger", Category: "weather", Icon: "waves",
-			Message: fmt.Sprintf("Forecast wave height peaks at %.0f ft, exceeding the %.0f-ft danger threshold.", peakWave, waveDangerFt),
-			Action:  "Avoid open-water passage until seas moderate.",
-		})
-	case peakWave >= waveWarningFt:
-		alerts = append(alerts, Alert{
-			Severity: "warning", Category: "weather", Icon: "waves",
-			Message: fmt.Sprintf("Forecast wave height peaks at %.0f ft (%.0f-%.0f ft warning range).", peakWave, waveWarningFt, waveDangerFt),
-			Action:  "Expect rough, tiring conditions; stow gear and brief the crew.",
-		})
+	if !w.WaveDataUnavailable {
+		if alert, ok := buildPeakWaveAlert(w, peakWave, peakWaveIdx); ok {
+			alerts = append(alerts, alert)
+		}
 	}
 
 	// Steep seas: tall waves on a short period, checked pairwise by hour then
 	// falling back to the summary pair.
-	if steepSeas(w) {
+	if msg, ok := steepSeas(w); ok {
 		alerts = append(alerts, Alert{
 			Severity: "danger", Category: "weather", Icon: "waves",
-			Message: fmt.Sprintf("Short wave period (<= %.0fs) with wave height over %.0f ft indicates steep, dangerous seas.", waveSteepPeriodSecs, waveSteepHeightFt),
+			Message: msg,
 			Action:  "Avoid the passage; steep breaking seas risk broaching and knockdown.",
 		})
 	}
@@ -152,8 +135,17 @@ func Evaluate(weatherJSON, tidesJSON []byte) []Alert {
 		})
 	}
 
-	// Serious weather changes (wind speed doubling within 6h or temperature drop > 15°F).
-	if msg, ok := seriousWeatherShift(w); ok {
+	// Wind speed surge (wind speed doubling to >= 16 kts within 6h).
+	if msg, ok := windSpeedSurge(w); ok {
+		alerts = append(alerts, Alert{
+			Severity: "warning", Category: "weather", Icon: "air",
+			Message: msg,
+			Action:  "Anticipate squalls or frontal passage; reef early before winds build.",
+		})
+	}
+
+	// Sharp temperature drop (> 15°F).
+	if msg, ok := temperatureDrop(w); ok {
 		alerts = append(alerts, Alert{
 			Severity: "warning", Category: "weather", Icon: "thermostat",
 			Message: msg,
@@ -269,108 +261,471 @@ func EvaluateHeadings(weatherJSON []byte, directBearingDeg, directDistNM float64
 	return alerts
 }
 
+func buildPeakWindAlert(w model.WeatherSummary, peakWind float64, peakIdx int) (Alert, bool) {
+	if peakWind < windWarningKt {
+		return Alert{}, false
+	}
+	isDanger := peakWind > windDangerKt
+	dir := strings.TrimSpace(w.WindDirection)
+	if peakIdx >= 0 {
+		if d := windDirAt(w, peakIdx); d != "" {
+			dir = d
+		}
+	}
+	var gust float64
+	winStart, winEnd := peakIdx, peakIdx
+	if peakIdx >= 0 {
+		winStart, winEnd = contiguousSpan(len(w.HourlyWind), peakIdx, func(k int) bool {
+			if isDanger {
+				return w.HourlyWind[k] > windDangerKt
+			}
+			return w.HourlyWind[k] >= windWarningKt
+		})
+		gust = peakGustInRange(w, winStart, winEnd)
+	}
+	detail := formatPeakWindDetails(dir, gust, peakWind)
+	if isDanger {
+		msg := fmt.Sprintf("Forecast wind peaks at %.0f knots%s, exceeding the %.0f-knot danger threshold.", peakWind, detail, windDangerKt)
+		if peakIdx >= 0 {
+			if winStart != winEnd {
+				msg = fmt.Sprintf(
+					"Forecast wind peaks at %.0f knots%s around %s, exceeding the %.0f-knot danger threshold from %s.",
+					peakWind,
+					detail,
+					formatHour(w, peakIdx),
+					windDangerKt,
+					formatDashRange(w, winStart, winEnd),
+				)
+			} else {
+				msg = fmt.Sprintf(
+					"Forecast wind peaks at %.0f knots%s around %s, exceeding the %.0f-knot danger threshold.",
+					peakWind,
+					detail,
+					formatHour(w, peakIdx),
+					windDangerKt,
+				)
+			}
+		}
+		return Alert{
+			Severity: "danger", Category: "weather", Icon: "storm",
+			Message: msg,
+			Action:  "Postpone departure and secure the vessel until winds subside.",
+		}, true
+	}
+	msg := fmt.Sprintf("Forecast wind peaks at %.0f knots%s (%.0f-%.0f knot warning range).", peakWind, detail, windWarningKt, windDangerKt)
+	if peakIdx >= 0 {
+		if winStart != winEnd {
+			msg = fmt.Sprintf(
+				"Forecast wind peaks at %.0f knots%s around %s, remaining in the %.0f-%.0f knot warning range from %s.",
+				peakWind,
+				detail,
+				formatHour(w, peakIdx),
+				windWarningKt,
+				windDangerKt,
+				formatDashRange(w, winStart, winEnd),
+			)
+		} else {
+			msg = fmt.Sprintf(
+				"Forecast wind peaks at %.0f knots%s around %s (%.0f-%.0f knot warning range).",
+				peakWind,
+				detail,
+				formatHour(w, peakIdx),
+				windWarningKt,
+				windDangerKt,
+			)
+		}
+	}
+	return Alert{
+		Severity: "warning", Category: "weather", Icon: "air",
+		Message: msg,
+		Action:  "Reef early and expect a strenuous, uncomfortable passage.",
+	}, true
+}
+
+func buildPeakWaveAlert(w model.WeatherSummary, peakWave float64, peakIdx int) (Alert, bool) {
+	if peakWave < waveWarningFt {
+		return Alert{}, false
+	}
+	isDanger := peakWave > waveDangerFt
+	winStart, winEnd := peakIdx, peakIdx
+	if peakIdx >= 0 {
+		winStart, winEnd = contiguousSpan(len(w.HourlyWaveHeight), peakIdx, func(k int) bool {
+			if isDanger {
+				return w.HourlyWaveHeight[k] > waveDangerFt
+			}
+			return w.HourlyWaveHeight[k] >= waveWarningFt
+		})
+	}
+	if isDanger {
+		msg := fmt.Sprintf("Forecast wave height peaks at %.0f ft, exceeding the %.0f-ft danger threshold.", peakWave, waveDangerFt)
+		if peakIdx >= 0 {
+			if winStart != winEnd {
+				msg = fmt.Sprintf(
+					"Forecast wave height peaks at %.0f ft around %s, exceeding the %.0f-ft danger threshold from %s.",
+					peakWave,
+					formatHour(w, peakIdx),
+					waveDangerFt,
+					formatDashRange(w, winStart, winEnd),
+				)
+			} else {
+				msg = fmt.Sprintf(
+					"Forecast wave height peaks at %.0f ft around %s, exceeding the %.0f-ft danger threshold.",
+					peakWave,
+					formatHour(w, peakIdx),
+					waveDangerFt,
+				)
+			}
+		}
+		return Alert{
+			Severity: "danger", Category: "weather", Icon: "waves",
+			Message: msg,
+			Action:  "Avoid open-water passage until seas moderate.",
+		}, true
+	}
+	msg := fmt.Sprintf("Forecast wave height peaks at %.0f ft (%.0f-%.0f ft warning range).", peakWave, waveWarningFt, waveDangerFt)
+	if peakIdx >= 0 {
+		if winStart != winEnd {
+			msg = fmt.Sprintf(
+				"Forecast wave height peaks at %.0f ft around %s, remaining in the %.0f-%.0f ft warning range from %s.",
+				peakWave,
+				formatHour(w, peakIdx),
+				waveWarningFt,
+				waveDangerFt,
+				formatDashRange(w, winStart, winEnd),
+			)
+		} else {
+			msg = fmt.Sprintf(
+				"Forecast wave height peaks at %.0f ft around %s (%.0f-%.0f ft warning range).",
+				peakWave,
+				formatHour(w, peakIdx),
+				waveWarningFt,
+				waveDangerFt,
+			)
+		}
+	}
+	return Alert{
+		Severity: "warning", Category: "weather", Icon: "waves",
+		Message: msg,
+		Action:  "Expect rough, tiring conditions; stow gear and brief the crew.",
+	}, true
+}
+
 // steepSeas reports whether any forecast hour (or the summary) pairs a wave
 // height above waveSteepHeightFt with a period at or below waveSteepPeriodSecs.
-func steepSeas(w model.WeatherSummary) bool {
+func steepSeas(w model.WeatherSummary) (string, bool) {
 	if w.WaveDataUnavailable {
-		return false
+		return "", false
 	}
 	n := len(w.HourlyWaveHeight)
 	if n > len(w.HourlyWavePeriod) {
 		n = len(w.HourlyWavePeriod)
 	}
+	isSteep := func(k int) bool {
+		p := w.HourlyWavePeriod[k]
+		return w.HourlyWaveHeight[k] > waveSteepHeightFt && p > 0 && p <= waveSteepPeriodSecs
+	}
+	bestIdx := -1
 	for i := 0; i < n; i++ {
-		p := w.HourlyWavePeriod[i]
-		if w.HourlyWaveHeight[i] > waveSteepHeightFt && p > 0 && p <= waveSteepPeriodSecs {
-			return true
+		if !isSteep(i) {
+			continue
+		}
+		if bestIdx < 0 ||
+			w.HourlyWaveHeight[i] > w.HourlyWaveHeight[bestIdx] ||
+			(w.HourlyWaveHeight[i] == w.HourlyWaveHeight[bestIdx] && w.HourlyWavePeriod[i] < w.HourlyWavePeriod[bestIdx]) {
+			bestIdx = i
 		}
 	}
-	return w.WaveHeightFt > waveSteepHeightFt && w.WavePeriod > 0 && w.WavePeriod <= waveSteepPeriodSecs
+	if bestIdx >= 0 {
+		startIdx, endIdx := contiguousSpan(n, bestIdx, isSteep)
+		if startIdx != endIdx {
+			return fmt.Sprintf(
+				"Short wave period (%.0fs, <= %.0fs) with waves up to %.1f ft from %s indicates steep, dangerous seas.",
+				w.HourlyWavePeriod[bestIdx],
+				waveSteepPeriodSecs,
+				w.HourlyWaveHeight[bestIdx],
+				formatDashRange(w, startIdx, endIdx),
+			), true
+		}
+		return fmt.Sprintf(
+			"Short wave period (%.0fs, <= %.0fs) with %.1f ft waves around %s indicates steep, dangerous seas.",
+			w.HourlyWavePeriod[bestIdx],
+			waveSteepPeriodSecs,
+			w.HourlyWaveHeight[bestIdx],
+			formatHour(w, bestIdx),
+		), true
+	}
+	if w.WaveHeightFt > waveSteepHeightFt && w.WavePeriod > 0 && w.WavePeriod <= waveSteepPeriodSecs {
+		return fmt.Sprintf(
+			"Short wave period (<= %.0fs) with wave height over %.0f ft indicates steep, dangerous seas.",
+			waveSteepPeriodSecs,
+			waveSteepHeightFt,
+		), true
+	}
+	return "", false
 }
 
 // suddenDeterioration checks if wind or wave conditions jump from Safe (<18 kt / <7 ft)
 // to Danger (>33 kt / >13 ft) within any 3-hour sliding window.
 func suddenDeterioration(w model.WeatherSummary) (string, bool) {
+	type jump struct {
+		startIdx, endIdx int
+		base, peak       float64
+		delta            float64
+		isDay1           bool
+	}
+	betterJump := func(a, b jump) bool {
+		if a.isDay1 != b.isDay1 {
+			return a.isDay1
+		}
+		if a.delta != b.delta {
+			return a.delta > b.delta
+		}
+		if a.peak != b.peak {
+			return a.peak > b.peak
+		}
+		spanA, spanB := a.endIdx-a.startIdx, b.endIdx-b.startIdx
+		if spanA != spanB {
+			return spanA < spanB
+		}
+		return a.startIdx < b.startIdx
+	}
+
+	var bestWind jump
+	foundWind := false
 	for i := 0; i < len(w.HourlyWind); i++ {
 		if w.HourlyWind[i] >= windWarningKt {
 			continue
 		}
 		for j := i + 1; j <= i+3 && j < len(w.HourlyWind); j++ {
-			if w.HourlyWind[j] > windDangerKt {
-				return fmt.Sprintf("Sudden severe wind deterioration: winds escalate from %.0f knots (safe) to %.0f knots (danger) within %d hours.", w.HourlyWind[i], w.HourlyWind[j], j-i), true
+			if w.HourlyWind[j] <= windDangerKt {
+				continue
+			}
+			cand := jump{
+				startIdx: i,
+				endIdx:   j,
+				base:     w.HourlyWind[i],
+				peak:     w.HourlyWind[j],
+				delta:    math.Round(w.HourlyWind[j]) - math.Round(w.HourlyWind[i]),
+				isDay1:   !isNextDaySlot(w, i),
+			}
+			if !foundWind || betterJump(cand, bestWind) {
+				bestWind = cand
+				foundWind = true
 			}
 		}
 	}
+	if foundWind {
+		return fmt.Sprintf(
+			"Sudden severe wind deterioration: winds escalate from %.0f to %.0f knots (safe to danger) between %s (%s)%s.",
+			bestWind.base,
+			bestWind.peak,
+			formatBetweenRange(w, bestWind.startIdx, bestWind.endIdx),
+			formatDurationHours(bestWind.endIdx-bestWind.startIdx),
+			formatWindRangeDetails(w, bestWind.startIdx, bestWind.endIdx, bestWind.peak),
+		), true
+	}
+
 	// The wind half above still applies without wave coverage; only the
 	// sea-state half depends on readings this position does not have.
 	if w.WaveDataUnavailable {
 		return "", false
 	}
+	var bestWave jump
+	foundWave := false
 	for i := 0; i < len(w.HourlyWaveHeight); i++ {
 		if w.HourlyWaveHeight[i] >= waveWarningFt {
 			continue
 		}
 		for j := i + 1; j <= i+3 && j < len(w.HourlyWaveHeight); j++ {
-			if w.HourlyWaveHeight[j] > waveDangerFt {
-				return fmt.Sprintf("Sudden severe sea-state deterioration: waves build from %.1f ft (safe) to %.1f ft (danger) within %d hours.", w.HourlyWaveHeight[i], w.HourlyWaveHeight[j], j-i), true
+			if w.HourlyWaveHeight[j] <= waveDangerFt {
+				continue
+			}
+			cand := jump{
+				startIdx: i,
+				endIdx:   j,
+				base:     w.HourlyWaveHeight[i],
+				peak:     w.HourlyWaveHeight[j],
+				delta:    w.HourlyWaveHeight[j] - w.HourlyWaveHeight[i],
+				isDay1:   !isNextDaySlot(w, i),
+			}
+			if !foundWave || betterJump(cand, bestWave) {
+				bestWave = cand
+				foundWave = true
 			}
 		}
+	}
+	if foundWave {
+		return fmt.Sprintf(
+			"Sudden severe sea-state deterioration: waves build from %.1f ft to %.1f ft (safe to danger) between %s (%s).",
+			bestWave.base,
+			bestWave.peak,
+			formatBetweenRange(w, bestWave.startIdx, bestWave.endIdx),
+			formatDurationHours(bestWave.endIdx-bestWave.startIdx),
+		), true
 	}
 	return "", false
 }
 
 // precipitationWarning checks for heavy rain (> 0.1 in/hr) or snow in conditions.
 func precipitationWarning(w model.WeatherSummary) (string, bool) {
+	isSnow := func(k int) bool {
+		cl := strings.ToLower(w.HourlyConditions[k])
+		return strings.Contains(cl, "snow") || strings.Contains(cl, "blizzard")
+	}
+	for i := range w.HourlyConditions {
+		if isSnow(i) {
+			startIdx, endIdx := contiguousSpan(len(w.HourlyConditions), i, isSnow)
+			if startIdx != endIdx {
+				return fmt.Sprintf(
+					"Snow is forecast from %s, reducing visibility and creating slick decks.",
+					formatDashRange(w, startIdx, endIdx),
+				), true
+			}
+			return fmt.Sprintf(
+				"Snow is forecast around %s, reducing visibility and creating slick decks.",
+				formatHour(w, startIdx),
+			), true
+		}
+	}
 	condLower := strings.ToLower(w.Condition + " " + w.Summary)
 	if strings.Contains(condLower, "snow") || strings.Contains(condLower, "blizzard") || strings.Contains(condLower, "flurr") {
 		return "Snow is forecast, bringing freezing deck hazards and severely reduced visibility.", true
 	}
-	for _, c := range w.HourlyConditions {
-		cl := strings.ToLower(c)
-		if strings.Contains(cl, "snow") || strings.Contains(cl, "blizzard") {
-			return "Snow is forecast during the passage window, reducing visibility and creating slick decks.", true
-		}
-	}
 	var maxPrecip float64
-	for _, p := range w.HourlyPrecip {
+	peakIdx := -1
+	for i, p := range w.HourlyPrecip {
 		if p > maxPrecip {
 			maxPrecip = p
+			peakIdx = i
 		}
 	}
-	if maxPrecip > precipWarningInHr {
-		return fmt.Sprintf("Significant precipitation forecast (peaks at %.2f in/hr, exceeding %.1f in/hr), degrading visibility.", maxPrecip, precipWarningInHr), true
+	if maxPrecip > precipWarningInHr && peakIdx >= 0 {
+		startIdx, endIdx := contiguousSpan(len(w.HourlyPrecip), peakIdx, func(k int) bool {
+			return w.HourlyPrecip[k] > precipWarningInHr
+		})
+		if startIdx != endIdx {
+			return fmt.Sprintf(
+				"Significant precipitation forecast from %s (peaks at %.2f in/hr around %s, exceeding %.1f in/hr), degrading visibility.",
+				formatDashRange(w, startIdx, endIdx),
+				maxPrecip,
+				formatHour(w, peakIdx),
+				precipWarningInHr,
+			), true
+		}
+		return fmt.Sprintf(
+			"Significant precipitation forecast around %s (peaks at %.2f in/hr, exceeding %.1f in/hr), degrading visibility.",
+			formatHour(w, peakIdx),
+			maxPrecip,
+			precipWarningInHr,
+		), true
 	}
 	return "", false
 }
 
-// seriousWeatherShift checks for wind speed doubling (to >= 16 kts) within 6 hours
-// or a temperature drop exceeding 15°F.
-func seriousWeatherShift(w model.WeatherSummary) (string, bool) {
+// windSpeedSurge checks for wind speed doubling (to >= 16 kts) within 6 hours
+// from a base of at least 6 kts. Surges starting on the voyage day take
+// priority over next-day-only surges, favoring the largest whole-knot increase,
+// higher peak, shorter span (trimming flat lead-in/plateau hours), and earliest onset.
+func windSpeedSurge(w model.WeatherSummary) (string, bool) {
+	type surge struct {
+		startIdx, endIdx int
+		base, peak       float64
+		roundDelta       float64
+		roundPeak        float64
+		isDay1           bool
+	}
+	better := func(a, b surge) bool {
+		if a.isDay1 != b.isDay1 {
+			return a.isDay1
+		}
+		if a.roundDelta != b.roundDelta {
+			return a.roundDelta > b.roundDelta
+		}
+		if a.roundPeak != b.roundPeak {
+			return a.roundPeak > b.roundPeak
+		}
+		spanA, spanB := a.endIdx-a.startIdx, b.endIdx-b.startIdx
+		if spanA != spanB {
+			return spanA < spanB
+		}
+		return a.startIdx < b.startIdx
+	}
+
+	var best surge
+	found := false
 	for i := 0; i < len(w.HourlyWind); i++ {
 		base := w.HourlyWind[i]
 		if base < 6.0 {
 			continue
 		}
 		for j := i + 1; j <= i+6 && j < len(w.HourlyWind); j++ {
-			if w.HourlyWind[j] >= base*2.0 && w.HourlyWind[j] >= 16.0 {
-				return fmt.Sprintf("Wind speed more than doubles from %.0f knots to %.0f knots within %d hours.", base, w.HourlyWind[j], j-i), true
+			peak := w.HourlyWind[j]
+			if peak < base*2.0 || peak < 16.0 {
+				continue
+			}
+			cand := surge{
+				startIdx:   i,
+				endIdx:     j,
+				base:       base,
+				peak:       peak,
+				roundDelta: math.Round(peak) - math.Round(base),
+				roundPeak:  math.Round(peak),
+				isDay1:     !isNextDaySlot(w, i),
+			}
+			if !found || better(cand, best) {
+				best = cand
+				found = true
 			}
 		}
 	}
-	if len(w.HourlyTemp) > 1 {
-		maxPrior := w.HourlyTemp[0]
-		var maxDrop float64
-		for _, t := range w.HourlyTemp[1:] {
-			if maxPrior-t > maxDrop {
-				maxDrop = maxPrior - t
-			}
-			if t > maxPrior {
-				maxPrior = t
-			}
+	if !found {
+		return "", false
+	}
+	verb := "doubles"
+	if math.Round(best.peak) > math.Round(best.base)*2 {
+		verb = "more than doubles"
+	}
+	return fmt.Sprintf(
+		"Wind speed %s from %.0f to %.0f knots between %s (%s)%s.",
+		verb,
+		best.base,
+		best.peak,
+		formatBetweenRange(w, best.startIdx, best.endIdx),
+		formatDurationHours(best.endIdx-best.startIdx),
+		formatWindRangeDetails(w, best.startIdx, best.endIdx, best.peak),
+	), true
+}
+
+// temperatureDrop checks for a temperature drop exceeding 15°F across the
+// hourly forecast, reporting the peak-to-trough drop and time range.
+func temperatureDrop(w model.WeatherSummary) (string, bool) {
+	if len(w.HourlyTemp) <= 1 {
+		return "", false
+	}
+	maxPrior := w.HourlyTemp[0]
+	maxPriorIdx := 0
+	var maxDrop float64
+	var bestStart, bestEnd int
+	for i := 1; i < len(w.HourlyTemp); i++ {
+		t := w.HourlyTemp[i]
+		if drop := maxPrior - t; drop > maxDrop {
+			maxDrop = drop
+			bestStart = maxPriorIdx
+			bestEnd = i
 		}
-		if maxDrop > tempDropWarningF {
-			return fmt.Sprintf("Sharp temperature drop of %.0f°F forecast during the period, signaling a strong frontal passage.", maxDrop), true
+		if t >= maxPrior {
+			maxPrior = t
+			maxPriorIdx = i
 		}
+	}
+	if maxDrop > tempDropWarningF {
+		return fmt.Sprintf(
+			"Sharp temperature drop of %.0f°F (%.0f°F to %.0f°F) between %s, signaling a strong frontal passage.",
+			maxDrop,
+			w.HourlyTemp[bestStart],
+			w.HourlyTemp[bestEnd],
+			formatBetweenRange(w, bestStart, bestEnd),
+		), true
 	}
 	return "", false
 }
@@ -382,6 +737,31 @@ func windDirectionShift(w model.WeatherSummary) (string, bool) {
 	if n == 0 {
 		return "", false
 	}
+	type shift struct {
+		startIdx, endIdx int
+		diff             float64
+		maxSpd           float64
+		isDay1           bool
+	}
+	better := func(a, b shift) bool {
+		if a.isDay1 != b.isDay1 {
+			return a.isDay1
+		}
+		if math.Round(a.maxSpd) != math.Round(b.maxSpd) {
+			return math.Round(a.maxSpd) > math.Round(b.maxSpd)
+		}
+		if a.diff != b.diff {
+			return a.diff > b.diff
+		}
+		spanA, spanB := a.endIdx-a.startIdx, b.endIdx-b.startIdx
+		if spanA != spanB {
+			return spanA < spanB
+		}
+		return a.startIdx < b.startIdx
+	}
+
+	var best shift
+	found := false
 	for i := 0; i < n; i++ {
 		deg1, ok1 := cardinalToDegrees(w.HourlyWindDir[i])
 		if !ok1 {
@@ -404,12 +784,33 @@ func windDirectionShift(w model.WeatherSummary) (string, bool) {
 				continue
 			}
 			diff := angularDiff(deg1, deg2)
-			if diff > windShiftWarningDeg {
-				return fmt.Sprintf("Major wind shift of %.0f° (%s to %s) with winds over %.0f knots.", diff, w.HourlyWindDir[i], w.HourlyWindDir[j], math.Max(spd1, spd2)), true
+			if diff <= windShiftWarningDeg {
+				continue
+			}
+			cand := shift{
+				startIdx: i,
+				endIdx:   j,
+				diff:     diff,
+				maxSpd:   math.Max(spd1, spd2),
+				isDay1:   !isNextDaySlot(w, i),
+			}
+			if !found || better(cand, best) {
+				best = cand
+				found = true
 			}
 		}
 	}
-	return "", false
+	if !found {
+		return "", false
+	}
+	return fmt.Sprintf(
+		"Major wind shift of %.0f° (%s to %s) between %s with winds up to %.0f knots.",
+		best.diff,
+		strings.TrimSpace(w.HourlyWindDir[best.startIdx]),
+		strings.TrimSpace(w.HourlyWindDir[best.endIdx]),
+		formatBetweenRange(w, best.startIdx, best.endIdx),
+		best.maxSpd,
+	), true
 }
 
 // windWaveOpposition checks whether wind direction and wave direction are opposed
@@ -422,36 +823,211 @@ func windWaveOpposition(w model.WeatherSummary) (string, bool) {
 	if len(w.HourlyWaveDir) < n {
 		n = len(w.HourlyWaveDir)
 	}
-	for i := 0; i < n; i++ {
-		windDeg, ok := cardinalToDegrees(w.HourlyWindDir[i])
-		if !ok {
-			continue
+	opposingAt := func(i int) (windKt, waveFt float64, ok bool) {
+		windDeg, valid := cardinalToDegrees(w.HourlyWindDir[i])
+		if !valid {
+			return 0, 0, false
 		}
-		windKt := w.WindSpeedKt
+		windKt = w.WindSpeedKt
 		if i < len(w.HourlyWind) {
 			windKt = w.HourlyWind[i]
 		}
-		waveFt := w.WaveHeightFt
+		waveFt = w.WaveHeightFt
 		if i < len(w.HourlyWaveHeight) {
 			waveFt = w.HourlyWaveHeight[i]
 		}
 		if windKt <= choppyMinWindKt || waveFt < choppyMinWaveFt {
-			continue
+			return 0, 0, false
 		}
 		diff := angularDiff(windDeg, w.HourlyWaveDir[i])
-		if diff >= choppyOppositionMin && diff <= choppyOppositionMax {
-			return fmt.Sprintf("Opposing wind (%s at %.0f kts) and wave train (%.0f° at %.1f ft) will generate steep, choppy seas.", w.HourlyWindDir[i], windKt, w.HourlyWaveDir[i], waveFt), true
+		return windKt, waveFt, diff >= choppyOppositionMin && diff <= choppyOppositionMax
+	}
+
+	bestIdx := -1
+	var bestWind, bestWave float64
+	bestDay1 := false
+	for i := 0; i < n; i++ {
+		windKt, waveFt, ok := opposingAt(i)
+		if !ok {
+			continue
 		}
+		day1 := !isNextDaySlot(w, i)
+		if bestIdx < 0 ||
+			(day1 && !bestDay1) ||
+			(day1 == bestDay1 && (windKt > bestWind || (windKt == bestWind && waveFt > bestWave))) {
+			bestIdx = i
+			bestWind = windKt
+			bestWave = waveFt
+			bestDay1 = day1
+		}
+	}
+	if bestIdx >= 0 {
+		startIdx, endIdx := contiguousSpan(n, bestIdx, func(k int) bool {
+			_, _, ok := opposingAt(k)
+			return ok
+		})
+		timeClause := "around " + formatHour(w, bestIdx)
+		if startIdx != endIdx {
+			timeClause = "from " + formatDashRange(w, startIdx, endIdx)
+		}
+		return fmt.Sprintf(
+			"Opposing wind (%s at %.0f knots) and wave train (%.0f° at %.1f ft) %s will generate steep, choppy seas.",
+			strings.TrimSpace(w.HourlyWindDir[bestIdx]),
+			bestWind,
+			w.HourlyWaveDir[bestIdx],
+			bestWave,
+			timeClause,
+		), true
 	}
 	if w.WindSpeedKt > choppyMinWindKt && w.WaveHeightFt >= choppyMinWaveFt && w.WaveDirection > 0 {
 		if windDeg, ok := cardinalToDegrees(w.WindDirection); ok {
 			diff := angularDiff(windDeg, w.WaveDirection)
 			if diff >= choppyOppositionMin && diff <= choppyOppositionMax {
-				return fmt.Sprintf("Opposing wind (%s at %.0f kts) and swell direction (%.0f°) will produce steep, choppy seas.", w.WindDirection, w.WindSpeedKt, w.WaveDirection), true
+				return fmt.Sprintf("Opposing wind (%s at %.0f knots) and swell direction (%.0f°) will produce steep, choppy seas.", w.WindDirection, w.WindSpeedKt, w.WaveDirection), true
 			}
 		}
 	}
 	return "", false
+}
+
+func parseHourlyTimestamp(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{"2006-01-02T15:04", time.RFC3339, "2006-01-02T15:04:05", "2006-01-02 15:04"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// hourSlot resolves a forecast hour index to its 24-hour clock string ("15:00")
+// and whether it falls after the first calendar day in the forecast.
+func hourSlot(w model.WeatherSummary, idx int) (string, bool) {
+	if idx < 0 {
+		idx = 0
+	}
+	if idx < len(w.HourlyTime) {
+		if t, ok := parseHourlyTimestamp(w.HourlyTime[idx]); ok {
+			clock := t.Format("15:04")
+			if base, okBase := parseHourlyTimestamp(w.HourlyTime[0]); okBase {
+				return clock, t.Format("2006-01-02") != base.Format("2006-01-02")
+			}
+			return clock, idx >= 24
+		}
+	}
+	return fmt.Sprintf("%02d:00", idx%24), idx >= 24
+}
+
+func isNextDaySlot(w model.WeatherSummary, idx int) bool {
+	_, nextDay := hourSlot(w, idx)
+	return nextDay
+}
+
+func formatHour(w model.WeatherSummary, idx int) string {
+	clock, nextDay := hourSlot(w, idx)
+	if nextDay {
+		return clock + " next day"
+	}
+	return clock
+}
+
+func formatBetweenRange(w model.WeatherSummary, startIdx, endIdx int) string {
+	startClock, _ := hourSlot(w, startIdx)
+	endClock, endNext := hourSlot(w, endIdx)
+	if endNext {
+		return fmt.Sprintf("%s and %s next day", startClock, endClock)
+	}
+	return fmt.Sprintf("%s and %s", startClock, endClock)
+}
+
+func formatDashRange(w model.WeatherSummary, startIdx, endIdx int) string {
+	if startIdx == endIdx {
+		return formatHour(w, startIdx)
+	}
+	startClock, _ := hourSlot(w, startIdx)
+	endClock, endNext := hourSlot(w, endIdx)
+	if endNext {
+		return fmt.Sprintf("%s–%s next day", startClock, endClock)
+	}
+	return fmt.Sprintf("%s–%s", startClock, endClock)
+}
+
+func formatDurationHours(hours int) string {
+	if hours == 1 {
+		return "1 hour"
+	}
+	return fmt.Sprintf("%d hours", hours)
+}
+
+func contiguousSpan(n, centerIdx int, pred func(int) bool) (int, int) {
+	start, end := centerIdx, centerIdx
+	for start > 0 && pred(start-1) {
+		start--
+	}
+	for end+1 < n && pred(end+1) {
+		end++
+	}
+	return start, end
+}
+
+func windDirAt(w model.WeatherSummary, idx int) string {
+	if idx >= 0 && idx < len(w.HourlyWindDir) {
+		return strings.TrimSpace(w.HourlyWindDir[idx])
+	}
+	return ""
+}
+
+func peakGustInRange(w model.WeatherSummary, startIdx, endIdx int) float64 {
+	var peak float64
+	for k := startIdx; k <= endIdx && k < len(w.HourlyGusts); k++ {
+		if w.HourlyGusts[k] > peak {
+			peak = w.HourlyGusts[k]
+		}
+	}
+	return peak
+}
+
+func formatPeakWindDetails(dir string, gust, peakWind float64) string {
+	hasGust := math.Round(gust) > math.Round(peakWind)
+	switch {
+	case dir != "" && hasGust:
+		return fmt.Sprintf(" from %s (gusts to %.0f knots)", dir, gust)
+	case dir != "":
+		return " from " + dir
+	case hasGust:
+		return fmt.Sprintf(" (gusts to %.0f knots)", gust)
+	default:
+		return ""
+	}
+}
+
+func formatWindRangeDetails(w model.WeatherSummary, startIdx, endIdx int, endWind float64) string {
+	dirStart := windDirAt(w, startIdx)
+	dirEnd := windDirAt(w, endIdx)
+	peakGust := peakGustInRange(w, startIdx, endIdx)
+	hasGust := math.Round(peakGust) > math.Round(endWind)
+	var dirPart string
+	switch {
+	case dirStart != "" && dirEnd != "" && !strings.EqualFold(dirStart, dirEnd):
+		dirPart = fmt.Sprintf("shifting %s to %s", dirStart, dirEnd)
+	case dirEnd != "":
+		dirPart = "from " + dirEnd
+	case dirStart != "":
+		dirPart = "from " + dirStart
+	}
+	switch {
+	case dirPart != "" && hasGust:
+		return fmt.Sprintf(", %s with gusts to %.0f knots", dirPart, peakGust)
+	case dirPart != "":
+		return ", " + dirPart
+	case hasGust:
+		return fmt.Sprintf(", gusting to %.0f knots", peakGust)
+	default:
+		return ""
+	}
 }
 
 func cardinalToDegrees(dir string) (float64, bool) {

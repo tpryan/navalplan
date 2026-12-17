@@ -70,6 +70,14 @@ func TestGetWeatherForecast(t *testing.T) {
 		return res
 	}
 
+	makeHourlyTime := func(date string, n int) []string {
+		res := make([]string, n)
+		for i := range res {
+			res[i] = fmt.Sprintf("%sT%02d:00", date, i%24)
+		}
+		return res
+	}
+
 	// Marine series are []*float64 so a null stays distinguishable from a real
 	// zero reading.
 	makeHourlyPtr := func(val float64) []*float64 {
@@ -94,7 +102,11 @@ func TestGetWeatherForecast(t *testing.T) {
 			name: "Live forecast success",
 			args: WeatherArgs{Latitude: 10.0, Longitude: 20.0, Date: today},
 			mockFunc: func(opts *openmeteogo.Options) (*openmeteogo.WeatherData, error) {
+				if opts.Timezone.String() != "auto" {
+					t.Errorf("opts.Timezone = %q, want %q", opts.Timezone.String(), "auto")
+				}
 				return &openmeteogo.WeatherData{
+					Timezone: "America/Los_Angeles",
 					Daily: openmeteogo.Daily{
 						Time:                     []string{today},
 						WeatherCode:              []int{1},
@@ -111,6 +123,7 @@ func TestGetWeatherForecast(t *testing.T) {
 						},
 					},
 					Hourly: openmeteogo.Hourly{
+						Time:             makeHourlyTime(today, 24),
 						WindSpeed10m:     makeHourly(12.0),
 						WindDirection10m: make([]int, 24),
 						WeatherCode:      make([]int, 24),
@@ -211,6 +224,14 @@ func TestGetWeatherForecast(t *testing.T) {
 			}
 			if len(result.HourlyWind) != tt.wantHourly {
 				t.Errorf("len(HourlyWind) = %v, want %v", len(result.HourlyWind), tt.wantHourly)
+			}
+			if tt.name == "Live forecast success" {
+				if result.Timezone != "America/Los_Angeles" {
+					t.Errorf("Timezone = %q, want %q", result.Timezone, "America/Los_Angeles")
+				}
+				if len(result.HourlyTime) != tt.wantHourly {
+					t.Errorf("len(HourlyTime) = %d, want %d", len(result.HourlyTime), tt.wantHourly)
+				}
 			}
 		})
 	}

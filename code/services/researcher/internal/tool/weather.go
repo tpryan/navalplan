@@ -15,6 +15,10 @@ import (
 
 const metersToFeet = 3.28084
 
+// autoTimezone asks Open-Meteo to resolve the coordinates' local timezone
+// ("timezone=auto") so hourly arrays align with local clock hours.
+var autoTimezone = *time.FixedZone("auto", 0)
+
 // WeatherArgs defines the arguments for the get_weather_forecast tool.
 type WeatherArgs struct {
 	Latitude  float64 `json:"latitude" description:"Decimal latitude"`
@@ -25,6 +29,7 @@ type WeatherArgs struct {
 // WeatherResult defines the response structure for the get_weather_forecast tool.
 type WeatherResult struct {
 	Date             string    `json:"date"`
+	Timezone         string    `json:"timezone,omitempty"`
 	Condition        string    `json:"condition"`
 	ForecastType     string    `json:"forecast_type"`
 	MaxTemp          float64   `json:"max_temp"`
@@ -33,6 +38,7 @@ type WeatherResult struct {
 	MaxGustsKts      float64   `json:"max_gusts_kts"`
 	WindDirDeg       int       `json:"wind_dir_deg"`
 	WindDirection    string    `json:"wind_direction"`
+	HourlyTime       []string  `json:"hourly_time,omitempty"`
 	HourlyWind       []float64 `json:"hourly_wind"`
 	HourlyWindDir    []string  `json:"hourly_wind_dir"`
 	HourlyConditions []string  `json:"hourly_conditions"`
@@ -139,6 +145,7 @@ func (wp *WeatherProvider) GetWeatherForecast(ctx agent.Context, args WeatherArg
 	if weatherErr != nil || weather == nil || len(weather.Daily.WeatherCode) == 0 {
 		if daysUntil > 16 {
 			// Fallback climatology with full 24h hourly arrays
+			hourlyTime := make([]string, 24)
 			hourlyWind := make([]float64, 24)
 			hourlyWindDir := make([]string, 24)
 			hourlyConditions := make([]string, 24)
@@ -150,6 +157,7 @@ func (wp *WeatherProvider) GetWeatherForecast(ctx agent.Context, args WeatherArg
 			hourlyWaveDir := make([]float64, 24)
 
 			for i := 0; i < 24; i++ {
+				hourlyTime[i] = fmt.Sprintf("%sT%02d:00", args.Date, i)
 				hourlyWind[i] = 12.0
 				hourlyWindDir[i] = "NW"
 				hourlyConditions[i] = "Partly cloudy"
@@ -171,6 +179,7 @@ func (wp *WeatherProvider) GetWeatherForecast(ctx agent.Context, args WeatherArg
 				MaxGustsKts:      16.0,
 				WindDirDeg:       315,
 				WindDirection:    "NW",
+				HourlyTime:       hourlyTime,
 				HourlyWind:       hourlyWind,
 				HourlyWindDir:    hourlyWindDir,
 				HourlyConditions: hourlyConditions,
@@ -202,6 +211,7 @@ func (wp *WeatherProvider) buildWeatherOptions(lat, lng float64, date time.Time)
 	return openmeteogo.NewOptionsBuilder().
 		Latitude(lat).
 		Longitude(lng).
+		Timezone(autoTimezone).
 		TemperatureUnit(openmeteogo.Fahrenheit).
 		WindspeedUnit(openmeteogo.KN).
 		PrecipitationUnit(openmeteogo.PrecipitationUnit("inch")).
@@ -232,6 +242,7 @@ func (wp *WeatherProvider) buildMarineOptions(lat, lng float64, date time.Time) 
 		Latitude(lat).
 		Longitude(lng).
 		Marine(true).
+		Timezone(autoTimezone).
 		Start(date).
 		End(date.AddDate(0, 0, 1)).
 		DailyMetrics(openmeteogo.Metrics{
@@ -322,6 +333,7 @@ func (wp *WeatherProvider) processResults(weather, marine *openmeteogo.WeatherDa
 
 	return WeatherResult{
 		Date:                weather.Daily.Time[0],
+		Timezone:            weather.Timezone,
 		Condition:           condition,
 		ForecastType:        forecastType,
 		MaxTemp:             maxTemp,
@@ -330,6 +342,7 @@ func (wp *WeatherProvider) processResults(weather, marine *openmeteogo.WeatherDa
 		MaxGustsKts:         maxGusts,
 		WindDirDeg:          windDir,
 		WindDirection:       DegreesToDirection(float64(windDir)),
+		HourlyTime:          weather.Hourly.Time,
 		HourlyWind:          hourlyWind,
 		HourlyWindDir:       hourlyWindDir,
 		HourlyConditions:    hourlyConditions,

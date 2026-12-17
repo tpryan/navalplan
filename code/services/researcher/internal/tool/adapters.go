@@ -56,11 +56,13 @@ type WeatherResponse struct {
 	Summary          string    `json:"summary"`
 	Digest           string    `json:"digest,omitempty"`
 	SummaryDigest    string    `json:"summary_digest,omitempty"`
+	Timezone         string    `json:"timezone,omitempty"`
 	Condition        string    `json:"condition"`
 	TempMinF         float64   `json:"temp_min_f"`
 	TempMaxF         float64   `json:"temp_max_f"`
 	WindSpeedKt      float64   `json:"wind_speed_kt"`
 	WindDirection    string    `json:"wind_direction"`
+	HourlyTime       []string  `json:"hourly_time,omitempty"`
 	HourlyWind       []float64 `json:"hourly_wind"`
 	HourlyWindDir    []string  `json:"hourly_wind_dir"`
 	HourlyConditions []string  `json:"hourly_conditions"`
@@ -206,11 +208,13 @@ func (s *NauticalToolService) FetchWeather(ctx agent.Context, req WeatherRequest
 		Summary:          fmt.Sprintf("%s with max winds of %.1f kts", result.Condition, result.MaxWindKts),
 		Digest:           result.Digest,
 		SummaryDigest:    result.SummaryDigest,
+		Timezone:         result.Timezone,
 		Condition:        result.Condition,
 		TempMinF:         result.MinTemp,
 		TempMaxF:         result.MaxTemp,
 		WindSpeedKt:      result.MaxWindKts,
 		WindDirection:    result.WindDirection,
+		HourlyTime:       result.HourlyTime,
 		HourlyWind:       result.HourlyWind,
 		HourlyWindDir:    result.HourlyWindDir,
 		HourlyConditions: result.HourlyConditions,

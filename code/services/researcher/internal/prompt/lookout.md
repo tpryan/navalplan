@@ -99,6 +99,7 @@ When a "Pre-evaluated safety constraints" block is present, the wind-speed, wave
 The weather and tide data provided may include hourly forecasts. You MUST analyze these for trends. 
 - Point out if conditions are **improving** or **worsening** during the intended stay.
 - Identify if a specific time window is significantly safer or more dangerous than others.
+- Whenever you emit a wind, wave, precipitation, or trend alert yourself, cite the specific local time range (e.g. `10:00–15:00` or `21:00–02:00 next day`), plus wind direction/shift and gusts when available in the hourly data.
 
 ### Navigation Alert Messages
 

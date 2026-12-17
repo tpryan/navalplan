@@ -17,6 +17,11 @@ import (
 const forecastWindowDays = 16
 const metersToFeet = 3.28084
 
+// autoTimezone asks Open-Meteo to resolve the coordinates' local timezone
+// ("timezone=auto") so hourly forecast slices align with local clock hours,
+// tides, and sunrise/sunset rather than UTC.
+var autoTimezone = *time.FixedZone("auto", 0)
+
 // scaleFloats multiplies every entry in place and returns the slice. Used to
 // convert the metres the marine API reports into the feet stored on
 // WeatherSummary.
@@ -36,6 +41,7 @@ func fetchWavePoint(ctx context.Context, client *openmeteogo.Client, lat, lng fl
 		Marine(true).
 		Latitude(lat).
 		Longitude(lng).
+		Timezone(autoTimezone).
 		Start(date).
 		End(date.AddDate(0, 0, 1)).
 		DailyMetrics(openmeteogo.Metrics{
@@ -142,6 +148,7 @@ func fetchWeatherForDay(ctx context.Context, day model.VoyageDay) (model.Weather
 		opts := openmeteogo.NewOptionsBuilder().
 			Latitude(lat).
 			Longitude(lng).
+			Timezone(autoTimezone).
 			Start(day.TargetDate).
 			End(day.TargetDate.AddDate(0, 0, 1)).
 			DailyMetrics(openmeteogo.Metrics{
@@ -185,6 +192,7 @@ func fetchWeatherForDay(ctx context.Context, day model.VoyageDay) (model.Weather
 		opts := openmeteogo.NewOptionsBuilder().
 			Latitude(lat).
 			Longitude(lng).
+			Timezone(autoTimezone).
 			Start(historicalDate).
 			End(historicalDate.AddDate(0, 0, 1)).
 			DailyMetrics(openmeteogo.Metrics{
@@ -235,6 +243,8 @@ func fetchWeatherForDay(ctx context.Context, day model.VoyageDay) (model.Weather
 	ws := model.WeatherSummary{
 		Summary:          summary,
 		Condition:        condition,
+		Timezone:         weather.Timezone,
+		HourlyTime:       weather.Hourly.Time,
 		HourlyWind:       weather.Hourly.WindSpeed10m,
 		HourlyWindDir:    make([]string, len(weather.Hourly.WindDirection10m)),
 		HourlyConditions: hourlyConditions,

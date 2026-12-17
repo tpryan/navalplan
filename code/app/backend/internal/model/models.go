@@ -270,10 +270,12 @@ func haversineNM(lat1, lon1, lat2, lon2 float64) float64 {
 type WeatherSummary struct {
 	Summary          string    `json:"summary"`
 	Condition        string    `json:"condition"`
+	Timezone         string    `json:"timezone,omitempty"`
 	TempMinF         float64   `json:"temp_min_f"`
 	TempMaxF         float64   `json:"temp_max_f"`
 	WindSpeedKt      float64   `json:"wind_speed_kt"`
 	WindDirection    string    `json:"wind_direction"`
+	HourlyTime       []string  `json:"hourly_time,omitempty"`
 	HourlyWind       []float64 `json:"hourly_wind,omitempty"`
 	HourlyWindDir    []string  `json:"hourly_wind_dir,omitempty"`
 	HourlyConditions []string  `json:"hourly_conditions,omitempty"`
