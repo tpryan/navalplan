@@ -841,11 +841,8 @@ body:has(#modal-report:not(.hidden)) #track-layer-controls {
 }
 
 .np-report-back-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-weight: 600;
-    white-space: nowrap;
+    border-radius: 50%;
+    flex-shrink: 0;
 }
 
 #report-category-tabs,
